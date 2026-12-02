@@ -353,11 +353,16 @@ private fun ScheduleListTab(
     }
 }
 
+/** Jadwal master prodi dari server memakai UUID versi 5 dan tidak boleh dihapus dari HP (server balas 403). */
+internal fun isManagedScheduleId(scheduleId: String): Boolean =
+    runCatching { java.util.UUID.fromString(scheduleId).version() == 5 }.getOrDefault(false)
+
 @Composable
 private fun ApprovedScheduleCard(schedule: Schedule, onDelete: (String) -> Unit) {
     var showDeleteDialog by remember { mutableStateOf(false) }
+    val canDelete = remember(schedule.id) { !isManagedScheduleId(schedule.id) }
 
-    if (showDeleteDialog) {
+    if (showDeleteDialog && canDelete) {
         AlertDialog(
             onDismissRequest = { showDeleteDialog = false },
             title = { Text("Hapus Jadwal") },
@@ -384,10 +389,11 @@ private fun ApprovedScheduleCard(schedule: Schedule, onDelete: (String) -> Unit)
     val zone = java.time.ZoneId.of("Asia/Makassar")
     val now = LocalTime.now(zone)
     val today = java.time.LocalDate.now(zone).dayOfWeek.value
-    val start = runCatching { LocalTime.parse(schedule.startTime) }.getOrNull()
-    val end = runCatching { LocalTime.parse(schedule.endTime) }.getOrNull()
+    val start = com.monitorung.app.util.parseScheduleTime(schedule.startTime)
+    val end = com.monitorung.app.util.parseScheduleTime(schedule.endTime)
     val isActive = schedule.dayOfWeek == today && start != null && end != null &&
         now.isAfter(start) && now.isBefore(end)
+    val deleteClick: (() -> Unit)? = if (canDelete) ({ showDeleteDialog = true }) else null
 
     if (isActive) {
         GradientCard(
@@ -395,14 +401,14 @@ private fun ApprovedScheduleCard(schedule: Schedule, onDelete: (String) -> Unit)
             gradient = Brush.linearGradient(GradientBlueTeal),
             padding = 0.dp,
         ) {
-            ActiveScheduleCardContent(schedule = schedule, isActive = true, onDelete = { onDelete(schedule.id) })
+            ActiveScheduleCardContent(schedule = schedule, isActive = true, onDelete = deleteClick)
         }
     } else {
         PaperCard(
             modifier = Modifier.fillMaxWidth(),
             padding = 0.dp,
         ) {
-            ActiveScheduleCardContent(schedule = schedule, isActive = false, onDelete = { showDeleteDialog = true })
+            ActiveScheduleCardContent(schedule = schedule, isActive = false, onDelete = deleteClick)
         }
     }
 }
@@ -421,7 +427,7 @@ private fun dayLabel(day: Int): String = stringResource(
 )
 
 @Composable
-private fun ActiveScheduleCardContent(schedule: Schedule, isActive: Boolean, onDelete: () -> Unit) {
+private fun ActiveScheduleCardContent(schedule: Schedule, isActive: Boolean, onDelete: (() -> Unit)?) {
     Row(
         modifier = Modifier.padding(16.dp),
         verticalAlignment = Alignment.Top,
@@ -481,17 +487,19 @@ private fun ActiveScheduleCardContent(schedule: Schedule, isActive: Boolean, onD
             }
         }
 
-        Spacer(Modifier.weight(1f))
-        IconButton(
-            onClick = onDelete,
-            modifier = Modifier.size(32.dp)
-        ) {
-            Icon(
-                Icons.Default.Delete,
-                contentDescription = "Hapus jadwal",
-                modifier = Modifier.size(18.dp),
-                tint = if (isActive) Color.White.copy(alpha = 0.8f) else MaterialTheme.colorScheme.error,
-            )
+        if (onDelete != null) {
+            Spacer(Modifier.weight(1f))
+            IconButton(
+                onClick = onDelete,
+                modifier = Modifier.size(32.dp)
+            ) {
+                Icon(
+                    Icons.Default.Delete,
+                    contentDescription = "Hapus jadwal",
+                    modifier = Modifier.size(18.dp),
+                    tint = if (isActive) Color.White.copy(alpha = 0.8f) else MaterialTheme.colorScheme.error,
+                )
+            }
         }
     }
 }

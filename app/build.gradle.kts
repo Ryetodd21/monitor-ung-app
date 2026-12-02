@@ -5,13 +5,6 @@ plugins {
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.hilt)
     alias(libs.plugins.ksp)
-    // Round 27 — Firebase Cloud Messaging. The plugin reads
-    // `app/google-services.json` to generate FCM resources at build
-    // time. The file currently contains a PLACEHOLDER config (fake
-    // project_id, no real API key) — FCMService.kt stays dormant on
-    // device. To activate FCM: replace this file with the one
-    // downloaded from Firebase Console and rebuild.
-    alias(libs.plugins.google.services)
     alias(libs.plugins.cyclonedx)
 }
 
@@ -23,8 +16,8 @@ android {
         applicationId = "com.monitorung.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = 35
-        versionName = "0.32.2"
+        versionCode = 37
+        versionName = "0.32.4"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -80,12 +73,19 @@ android {
     // Product flavors: dev (no pinning, localhost) vs prod (pinning enabled, production URL)
     flavorDimensions += "environment"
     productFlavors {
+        // Satu sumber kebenaran pin bawaan (intermediate Let's Encrypt YE1 & YE2).
+        val defaultPinPrimary = "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4="
+        val defaultPinBackup = "sha256/s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y="
+        val pinPattern = Regex("""^sha256/[A-Za-z0-9+/]+=*$""")
+
         create("dev") {
             dimension = "environment"
             applicationIdSuffix = ".dev"
             versionNameSuffix = "-dev"
             buildConfigField("String", "API_BASE_URL", "\"http://10.0.2.2:8000\"")
             buildConfigField("boolean", "CERTIFICATE_PINNING_ENABLED", "false")
+            buildConfigField("String", "CERT_PIN_PRIMARY", "\"$defaultPinPrimary\"")
+            buildConfigField("String", "CERT_PIN_BACKUP", "\"$defaultPinBackup\"")
             // Wave 4: MQTT auth. Local mosquitto (no auth required for dev
             // convenience) — empty password keeps the optional paho call a no-op
             // when the broker doesn't enforce auth.
@@ -96,6 +96,23 @@ android {
             dimension = "environment"
             buildConfigField("String", "API_BASE_URL", "\"https://monitorterop.my.id\"")
             buildConfigField("boolean", "CERTIFICATE_PINNING_ENABLED", "true")
+            // Override opsional lewat -Pmonitorung.pin.primary=... atau env MONITORUNG_PIN_PRIMARY/_BACKUP saat rotasi CA.
+            // Nilai kosong "" diperbolehkan untuk menonaktifkan pin tertentu tanpa memaksa pin lama kembali.
+            val pinPrimary = (providers.gradleProperty("monitorung.pin.primary").orNull
+                ?: providers.environmentVariable("MONITORUNG_PIN_PRIMARY").orNull
+                ?: defaultPinPrimary).trim()
+            val pinBackup = (providers.gradleProperty("monitorung.pin.backup").orNull
+                ?: providers.environmentVariable("MONITORUNG_PIN_BACKUP").orNull
+                ?: defaultPinBackup).trim()
+            for ((label, pin) in listOf("primary" to pinPrimary, "backup" to pinBackup)) {
+                if (pin.isNotEmpty() && !pinPattern.matches(pin)) {
+                    throw GradleException(
+                        "TLS pin '$label' tidak valid: harus kosong atau berformat 'sha256/<base64>'."
+                    )
+                }
+            }
+            buildConfigField("String", "CERT_PIN_PRIMARY", "\"$pinPrimary\"")
+            buildConfigField("String", "CERT_PIN_BACKUP", "\"$pinBackup\"")
             // Round 29: MQTT auth baked into APK. Same shared secret as server.
             // MUST be passed via -PmqttPassword=... on the gradle command line or
             // via local.properties — no default fallback (Round 29 audit P0 #1).
@@ -187,14 +204,6 @@ dependencies {
     // MQTT - Eclipse Paho
     implementation(libs.paho.mqtt)
 
-    // Round 27 — Firebase Cloud Messaging (FCM) for OS-level push.
-    // The firebase-messaging artifact is shipped via Google Play
-    // Services on most devices, so the on-device APK size impact
-    // is small. The FirebaseMessagingService (FCMService.kt) is
-    // wired in code but stays dormant until `google-services.json`
-    // is present in `app/`.
-    implementation(libs.firebase.messaging)
-
     // Background work
     implementation(libs.androidx.work.runtime.ktx)
 
@@ -206,9 +215,6 @@ dependencies {
 
     // Coroutines trio (core + android + play-services)
     implementation(libs.bundles.coroutines)
-
-    // Accompanist (permissions)
-    implementation(libs.accompanist.permissions)
 
     // Biometric authentication — required to access app after auto-login
     implementation(libs.androidx.biometric)

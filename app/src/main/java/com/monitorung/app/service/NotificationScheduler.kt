@@ -4,11 +4,13 @@ import android.content.Context
 import androidx.work.*
 import com.monitorung.app.domain.model.ClassSession
 import com.monitorung.app.domain.model.Schedule
+import com.monitorung.app.util.parseScheduleTime
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.ZoneId
+import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -50,14 +52,17 @@ class NotificationScheduler @Inject constructor(
             if (daysAhead < minDaysAhead) daysAhead += 7
             return now.toLocalDate().plusDays(daysAhead.toLong()).atTime(time)
         }
+        internal const val AUTO_SYNC_JITTER_MAX_MS = 15L * 60L * 1000L
+
         internal fun nextAutoSync(now: LocalDateTime): LocalDateTime {
             val target = now.toLocalDate().atTime(22, 0)
             return if (target.isAfter(now)) target else target.plusDays(1)
         }
 
-        internal fun occurrenceSession(session: ClassSession, start: LocalDateTime): ClassSession {
+        internal fun occurrenceSession(session: ClassSession, start: LocalDateTime): ClassSession? {
             val zone = ZoneId.of("Asia/Makassar")
-            var end = start.toLocalDate().atTime(LocalTime.parse(session.endTime))
+            val endLocal = parseScheduleTime(session.endTime) ?: return null
+            var end = start.toLocalDate().atTime(endLocal)
             if (!end.isAfter(start)) end = end.plusDays(1)
             return session.copy(
                 startTimestamp = start.atZone(zone).toInstant().toEpochMilli(),
@@ -68,17 +73,17 @@ class NotificationScheduler @Inject constructor(
     }
 
     // ─── Morning notification at 07:00 WITA ────────────────────────────────────
-    fun scheduleMorningNotification() {
+    fun scheduleMorningNotification(forTomorrow: Boolean = false) {
         val now = java.time.LocalDateTime.now(java.time.ZoneId.of("Asia/Makassar"))
         var target = now.toLocalDate().atTime(7, 0)
 
         // WITA = UTC+8, LocalDateTime.now() already adjusted
 
-        if (now.toLocalTime().isAfter(target.toLocalTime())) {
-            target = target.plusDays(1)
+        if (forTomorrow || now.toLocalTime().isAfter(target.toLocalTime())) {
+            target = now.toLocalDate().plusDays(1).atTime(7, 0)
         }
 
-        val delayMs = java.time.Duration.between(now, target).toMillis()
+        val delayMs = java.time.Duration.between(now, target).toMillis().coerceAtLeast(0)
 
         val work = OneTimeWorkRequestBuilder<MorningNotificationWorker>()
             .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
@@ -100,13 +105,13 @@ class NotificationScheduler @Inject constructor(
     fun scheduleClassReminder(session: ClassSession, minDaysAhead: Int = 0) {
         val zone = ZoneId.of("Asia/Makassar")
         val now = java.time.LocalDateTime.now(zone)
-        val classTime = runCatching { LocalTime.parse(session.startTime) }.getOrNull() ?: return
+        val classTime = parseScheduleTime(session.startTime) ?: return
         val reminderTime = classTime.minusHours(2)
         // Pick the next occurrence of session.dayOfWeek from today. If today is
         // class day but the reminder time has already passed, roll to next week.
         val reminderDay = if (classTime.hour < 2) (session.dayOfWeek + 5) % 7 + 1 else session.dayOfWeek
         val target = nextOccurrence(reminderDay, reminderTime, zone, minDaysAhead)
-        val occurrence = occurrenceSession(session, target.plusHours(2))
+        val occurrence = occurrenceSession(session, target.plusHours(2)) ?: return
 
         val delayMs = java.time.Duration.between(now, target).toMillis()
         if (delayMs <= 0) return
@@ -119,7 +124,8 @@ class NotificationScheduler @Inject constructor(
             "end_time" to session.endTime,
             "start_timestamp" to occurrence.startTimestamp,
             "end_timestamp" to occurrence.endTimestamp,
-            "day_of_week" to session.dayOfWeek
+            "day_of_week" to session.dayOfWeek,
+            "campus_id" to session.campusId
         )
 
         val work = OneTimeWorkRequestBuilder<ClassReminderWorker>()
@@ -139,13 +145,13 @@ class NotificationScheduler @Inject constructor(
     fun scheduleClassStart(session: ClassSession, minDaysAhead: Int = 0) {
         val zone = ZoneId.of("Asia/Makassar")
         val now = java.time.LocalDateTime.now(zone)
-        val classTime = runCatching { LocalTime.parse(session.startTime) }.getOrNull() ?: return
-        val endTime = runCatching { LocalTime.parse(session.endTime) }.getOrNull() ?: return
+        val classTime = parseScheduleTime(session.startTime) ?: return
+        val endTime = parseScheduleTime(session.endTime) ?: return
         val activeToday = minDaysAhead == 0 && now.dayOfWeek.value == session.dayOfWeek &&
             !now.toLocalTime().isBefore(classTime) && now.toLocalTime().isBefore(endTime)
         val target = if (activeToday) now.toLocalDate().atTime(classTime)
             else nextOccurrence(session.dayOfWeek, classTime, zone, minDaysAhead)
-        val occurrence = occurrenceSession(session, target)
+        val occurrence = occurrenceSession(session, target) ?: return
 
         val delayMs = java.time.Duration.between(now, target).toMillis().coerceAtLeast(0)
 
@@ -157,7 +163,8 @@ class NotificationScheduler @Inject constructor(
             "end_time" to session.endTime,
             "start_timestamp" to occurrence.startTimestamp,
             "end_timestamp" to occurrence.endTimestamp,
-            "day_of_week" to session.dayOfWeek
+            "day_of_week" to session.dayOfWeek,
+            "campus_id" to session.campusId
         )
 
         val work = OneTimeWorkRequestBuilder<ClassStartWorker>()
@@ -198,18 +205,18 @@ class NotificationScheduler @Inject constructor(
         nextClassOccurrence(dayOfWeek, time, LocalDateTime.now(zone), minDaysAhead)
 
     // ─── Sync reminder at 21:45 WITA ────────────────────────────────────────────
-    fun scheduleSyncReminder(pendingCount: Int) {
+    fun scheduleSyncReminder(pendingCount: Int, forTomorrow: Boolean = false) {
         val now = java.time.LocalDateTime.now(ZoneId.of("Asia/Makassar"))
         var target = now.toLocalDate().atTime(21, 45)
 
-        if (now.toLocalTime().isAfter(target.toLocalTime())) {
-            target = target.plusDays(1)
+        if (forTomorrow || now.toLocalTime().isAfter(target.toLocalTime())) {
+            target = now.toLocalDate().plusDays(1).atTime(21, 45)
         }
 
         val delayMs = java.time.Duration.between(now, target).toMillis()
 
         val work = OneTimeWorkRequestBuilder<SyncReminderWorker>()
-            .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
+            .setInitialDelay(delayMs.coerceAtLeast(0), TimeUnit.MILLISECONDS)
             .setInputData(workDataOf("pending_count" to pendingCount))
             .addTag(WORK_SYNC_REMINDER)
             .build()
@@ -222,14 +229,20 @@ class NotificationScheduler @Inject constructor(
     }
 
     // ─── Sync at 22:00 WITA ─────────────────────────────────────────────────
-    fun scheduleAutoSync() {
+    fun scheduleAutoSync(forTomorrow: Boolean = false) {
         val now = java.time.LocalDateTime.now(ZoneId.of("Asia/Makassar"))
-        val target = nextAutoSync(now)
+        val target = if (forTomorrow) {
+            now.toLocalDate().plusDays(1).atTime(22, 0)
+        } else {
+            nextAutoSync(now)
+        }
 
-        val delayMs = java.time.Duration.between(now, target).toMillis()
+        // Sebar beban 22:00 WITA hingga +15 menit agar ratusan HP di Wi-Fi kampus tidak menembak /api/logs/batch serentak.
+        val jitterMs = ThreadLocalRandom.current().nextLong(0L, AUTO_SYNC_JITTER_MAX_MS)
+        val delayMs = java.time.Duration.between(now, target).toMillis().coerceAtLeast(0) + jitterMs
 
         val work = OneTimeWorkRequestBuilder<AutoSyncWorker>()
-            .setInitialDelay(delayMs.coerceAtLeast(0), TimeUnit.MILLISECONDS)
+            .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
             .setConstraints(Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
                 .setRequiresBatteryNotLow(true)
@@ -263,8 +276,8 @@ class NotificationScheduler @Inject constructor(
     fun Schedule.toClassSession(): ClassSession? {
         if (!isActive) return null
         val zone = ZoneId.of("Asia/Makassar")
-        val start = runCatching { LocalTime.parse(startTime) }.getOrNull() ?: return null
-        val end = runCatching { LocalTime.parse(endTime) }.getOrNull() ?: return null
+        val start = parseScheduleTime(startTime) ?: return null
+        val end = parseScheduleTime(endTime) ?: return null
         val day = nextOccurrence(dayOfWeek, start, zone)
         val startTs = day.atZone(zone).toInstant().toEpochMilli()
         return ClassSession(
@@ -276,29 +289,7 @@ class NotificationScheduler @Inject constructor(
             endTime = endTime,
             startTimestamp = startTs,
             endTimestamp = day.with(end).atZone(zone).toInstant().toEpochMilli(),
-        )
-    }
-
-    // ─── Background SOT collection every 4 hours (outside class hours) ─────────
-    // Supplements class-hour monitoring with data from outside class windows.
-    // Respects battery level — skips if < 15% and not charging.
-    fun scheduleBackgroundSotCollection() {
-        val constraints = Constraints.Builder()
-            .setRequiresBatteryNotLow(true)
-            .build()
-
-        val periodicWork = PeriodicWorkRequestBuilder<BackgroundSotWorker>(
-            4, TimeUnit.HOURS,
-            30, TimeUnit.MINUTES // flex interval
-        )
-            .setConstraints(constraints)
-            .addTag(WORK_DATA_COLLECT)
-            .build()
-
-        workManager.enqueueUniquePeriodicWork(
-            WORK_DATA_COLLECT,
-            ExistingPeriodicWorkPolicy.KEEP,
-            periodicWork
+            campusId = campusId,
         )
     }
 

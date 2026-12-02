@@ -2,25 +2,96 @@ package com.monitorung.app.service
 
 import androidx.core.content.edit
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
-import android.os.BatteryManager
-import android.os.PowerManager
 import androidx.work.*
 import com.monitorung.app.data.local.dao.AppUsageLogDao
 import com.monitorung.app.data.local.dao.LocationLogDao
 import com.monitorung.app.data.remote.api.MonitorUNGApi
 import com.monitorung.app.data.remote.dto.BatchLogRequest
+import com.monitorung.app.data.remote.dto.parseApiErrorDetail
+import com.monitorung.app.data.remote.dto.toDto
+import com.monitorung.app.data.remote.dto.toSyncDto
 import com.monitorung.app.domain.repository.AuthRepository
+import com.monitorung.app.util.getBatteryLevel
+import com.monitorung.app.util.isDeviceCharging
 import dagger.hilt.android.qualifiers.ApplicationContext
-import kotlinx.coroutines.flow.first
 import java.time.LocalTime
 import java.time.ZoneId
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
+
+internal sealed interface BatchSyncOutcome {
+    data class Synced(val count: Int, val remaining: Boolean) : BatchSyncOutcome
+    data object Unauthorized : BatchSyncOutcome
+    data class Failed(val message: String) : BatchSyncOutcome
+}
+
+/**
+ * Jalur tunggal kirim batch log pending ke `/api/logs/batch` (dipakai sinkronisasi manual & otomatis).
+ * Mengulang sekali saat `409 Conflict` (balapan transaksi/MQTT) dan hanya menandai baris yang di-ACK server.
+ */
+internal suspend fun syncPendingBatches(
+    context: Context,
+    api: MonitorUNGApi,
+    authRepository: AuthRepository,
+    appUsageLogDao: AppUsageLogDao,
+    locationLogDao: LocationLogDao,
+    maxBatches: Int = 10,
+): BatchSyncOutcome {
+    val studentId = authRepository.awaitStudentId() ?: return BatchSyncOutcome.Failed("No user")
+    val deviceId = com.monitorung.app.util.installationId(context)
+    var totalSynced = 0
+
+    repeat(maxBatches) {
+        val token = authRepository.getAccessToken() ?: return BatchSyncOutcome.Unauthorized
+        val pendingUsage = appUsageLogDao.getPending(studentId, 100)
+        val pendingLocationRaw = locationLogDao.getPending(studentId, 100)
+        if (pendingUsage.isEmpty() && pendingLocationRaw.isEmpty()) {
+            return BatchSyncOutcome.Synced(totalSynced, remaining = false)
+        }
+        // Baris lokasi pra-upgrade tanpa koordinat (GPS gagal indoor) tidak dikirim sebagai (0.0, 0.0).
+        val (pendingLocation, invalidLocations) = pendingLocationRaw.partition { it.latitude != null && it.longitude != null }
+        if (invalidLocations.isNotEmpty()) {
+            locationLogDao.markSynced(invalidLocations.map { it.id })
+        }
+        if (pendingUsage.isEmpty() && pendingLocation.isEmpty()) return@repeat
+
+        val usageDtos = pendingUsage.map { it.toSyncDto() }
+        val locationDtos = pendingLocation.map { it.toDto() }
+        var response = api.postBatchLogs(
+            "Bearer $token",
+            BatchLogRequest(deviceId, UUID.randomUUID().toString(), usageDtos, locationDtos),
+        )
+        if (response.code() == 409) {
+            val retryToken = authRepository.getAccessToken() ?: token
+            response = api.postBatchLogs(
+                "Bearer $retryToken",
+                BatchLogRequest(deviceId, UUID.randomUUID().toString(), usageDtos, locationDtos),
+            )
+        }
+        when {
+            response.isSuccessful -> {
+                val body = response.body() ?: return BatchSyncOutcome.Failed("Respons sync kosong")
+                val syncedIds = body.syncedClientIds.toSet()
+                appUsageLogDao.markSynced(pendingUsage.filter { "usage:${it.id}" in syncedIds })
+                locationLogDao.markSynced(pendingLocation.filter { "location:${it.id}" in syncedIds }.map { it.id })
+                context.getSharedPreferences("sync_prefs", Context.MODE_PRIVATE).edit {
+                    putLong("last_sync_${studentId}", System.currentTimeMillis())
+                }
+                totalSynced += syncedIds.size
+                if (syncedIds.isEmpty()) return BatchSyncOutcome.Failed("Server tidak mengakui item batch")
+            }
+            response.code() == 401 -> return BatchSyncOutcome.Unauthorized
+            else -> return BatchSyncOutcome.Failed(
+                parseApiErrorDetail(response) ?: "Sinkronisasi gagal (${response.code()})"
+            )
+        }
+    }
+    val remaining = appUsageLogDao.getPendingCount(studentId) > 0 || locationLogDao.getPendingCount(studentId) > 0
+    return BatchSyncOutcome.Synced(totalSynced, remaining = remaining)
+}
 
 @Singleton
 class DataSyncManager @Inject constructor(
@@ -59,8 +130,8 @@ class DataSyncManager @Inject constructor(
         }
 
         // Battery-aware check: skip sync if battery is critically low and not charging
-        val batteryLevel = getBatteryLevel()
-        val isCharging = isCharging()
+        val batteryLevel = getBatteryLevel(context)
+        val isCharging = isDeviceCharging(context)
         if (batteryLevel < BATTERY_THRESHOLD_LOW && !isCharging) {
             // Defer sync — device is low on battery and not charging
             scheduleBatteryDeferredSync()
@@ -68,41 +139,19 @@ class DataSyncManager @Inject constructor(
         }
 
         return try {
-            val token = authRepository.getAccessToken() ?: return false
-            val studentId = authRepository.getCurrentUser().first()?.studentId ?: return false
-            val pendingUsage = appUsageLogDao.getPending(studentId, 100)
-            val pendingLocation = locationLogDao.getPending(studentId, 100)
-
-            if (pendingUsage.isEmpty() && pendingLocation.isEmpty()) {
-                return true
-            }
-
-            val deviceId = getDeviceId()
-            val idempotencyKey = UUID.randomUUID().toString()
-
-            val request = BatchLogRequest(
-                deviceId = deviceId,
-                idempotencyKey = idempotencyKey,
-                appUsageLogs = pendingUsage.map { it.toDto() },
-                locationLogs = pendingLocation.map { it.toDto() }
-            )
-
-            val response = api.postBatchLogs("Bearer $token", request)
-            if (response.isSuccessful) {
-                val body = response.body() ?: return false
-                val syncedIds = body.syncedClientIds.toSet()
-                appUsageLogDao.markSynced(pendingUsage.filter { "usage:${it.id}" in syncedIds })
-                locationLogDao.markSynced(pendingLocation.filter { "location:${it.id}" in syncedIds }.map { it.id })
-                context.getSharedPreferences("sync_prefs", Context.MODE_PRIVATE).edit {
-                    putLong("last_sync_${studentId}", System.currentTimeMillis())
+            when (val outcome = syncPendingBatches(context, api, authRepository, appUsageLogDao, locationLogDao)) {
+                is BatchSyncOutcome.Synced -> {
+                    runCatching {
+                        locationLogDao.deleteOldSynced(System.currentTimeMillis() - 30L * 24 * 60 * 60 * 1000)
+                    }
+                    !outcome.remaining
                 }
-                appUsageLogDao.getPendingCount(studentId) == 0 && locationLogDao.getPendingCount(studentId) == 0
-            } else if (response.code() == 401) {
-                // A transient refresh failure also returns the original 401; keep nightly work.
-                if (authRepository.getRefreshToken() == null) cancelAutoSync()
-                false
-            } else {
-                false
+                BatchSyncOutcome.Unauthorized -> {
+                    // A transient refresh failure also returns the original 401; keep nightly work.
+                    if (authRepository.getRefreshToken() == null) cancelAutoSync()
+                    false
+                }
+                is BatchSyncOutcome.Failed -> false
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
@@ -110,16 +159,6 @@ class DataSyncManager @Inject constructor(
             scheduleNetworkConstrainedSync()
             false
         }
-    }
-
-    private fun getDeviceId(): String {
-        return com.monitorung.app.util.installationId(context)
-    }
-
-    /** Called when network becomes available. */
-    fun onNetworkAvailable() {
-        WorkManager.getInstance(context)
-            .pruneWork()
     }
 
     /**
@@ -169,7 +208,7 @@ class DataSyncManager @Inject constructor(
         notificationScheduler.scheduleSyncReminder(pendingCount)
     }
 
-    fun scheduleAutoSync() = notificationScheduler.scheduleAutoSync()
+    fun scheduleAutoSync(forTomorrow: Boolean = false) = notificationScheduler.scheduleAutoSync(forTomorrow)
 
     fun cancelAutoSync() {
         workManager.cancelUniqueWork(SYNC_WORK_NAME)
@@ -185,55 +224,4 @@ class DataSyncManager @Inject constructor(
         return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
-    /**
-     * Returns battery percentage (0-100). Returns 100 if unable to determine.
-     */
-    private fun getBatteryLevel(): Int {
-        return try {
-            val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-            val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-            val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
-            if (level >= 0 && scale > 0) {
-                (level * 100 / scale)
-            } else 100
-        } catch (e: Exception) {
-            100 // Default to safe value
-        }
-    }
-
-    private fun isCharging(): Boolean {
-        return try {
-            val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-            val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
-            status == BatteryManager.BATTERY_STATUS_CHARGING ||
-                    status == BatteryManager.BATTERY_STATUS_FULL
-        } catch (e: Exception) {
-            false
-        }
-    }
-
-    private fun com.monitorung.app.data.local.entity.AppUsageLogEntity.toDto() =
-        com.monitorung.app.data.remote.dto.AppUsageLogDto(
-            clientId = "usage:$id",
-            logDate = logDate,
-            totalScreenTimeMinutes = totalScreenTimeMinutes,
-            socialMediaTimeMinutes = socialMediaTimeMinutes,
-            gameTimeMinutes = gameTimeMinutes,
-            otherAppTimeMinutes = otherAppTimeMinutes,
-            unlockCount = unlockCount,
-            usedDuringClass = usedDuringClass,
-            scheduleId = scheduleId
-        )
-
-    private fun com.monitorung.app.data.local.entity.LocationLogEntity.toDto() =
-        com.monitorung.app.data.remote.dto.LocationLogDto(
-            clientId = "location:$id",
-            recordedAt = recordedAt,
-            latitude = latitude ?: 0.0,
-            longitude = longitude ?: 0.0,
-            campusId = campusId,
-            isOnCampus = isOnCampus,
-            matchesSchedule = matchesSchedule,
-            scheduleId = scheduleId
-        )
 }

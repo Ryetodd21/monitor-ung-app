@@ -8,7 +8,7 @@ Aplikasi mahasiswa: login, izin, jadwal, monitoring penggunaan ponsel saat kulia
 
 | Bagian | Konfigurasi |
 | --- | --- |
-| Identitas | `com.monitorung.app`; versionCode 34, versionName 0.32.1. Distribusi publik terakhir di website: 0.29.1 (belum diperbarui). |
+| Identitas | `com.monitorung.app`; `versionCode=36`, `versionName="0.32.3"` di `app/build.gradle.kts`. Build prod 0.32.3 (2026-11-23) memuat perbaikan waktu lokasi UTC, retry MQTT, dan pin sertifikat intermediate YE1+YE2; belum dipublikasikan/diuji perangkat. |
 | Toolchain | Kotlin/Compose compiler 2.4.21, AGP 9.5.1, KSP 2.3.13, Gradle 9.9.1, JVM 17. |
 | Android | minSdk 26, targetSdk/compileSdk 37. ABI arm64-v8a, armeabi-v7a, x86_64; split + universal APK. |
 | UI | Compose BOM 2026.09.00, Material 3, Navigation Compose, window size classes, biometric. |
@@ -104,6 +104,8 @@ Keduanya mengambil maks 100 usage + 100 location per batch, mengirim `/api/logs/
 
 Pemetaan JSON di `Dtos.kt` harus cocok dengan schema server: `logs`, `locations`, `client_id`, `log_date`, `recorded_at`, `schedule_id`, `idempotency_key`, `synced_client_ids`. Perubahan property Kotlin tanpa `@SerializedName` bisa merusak API meski kompilasi lulus.
 
+`recorded_at` lokasi baru dibentuk sekali dari epoch ke ISO 8601 UTC (`Z`), disimpan di Room dan dipakai persis untuk MQTT, HTTP manual, dan HTTP otomatis. `log_date` penggunaan tetap tanggal bisnis WITA. Untuk `PENDING` pra-upgrade, kirim string tersimpan tanpa konversi: kunci dedup HTTP memakai mahasiswa, **teks** `recorded_at`, dan koordinat dibulatkan 4 desimal; `client_id` hanya untuk ACK. Room tidak membedakan belum pernah dikirim dari sudah tersimpan di server tetapi ACK hilang. Konsekuensi: HTTP tetap menafsirkan waktu lama tanpa offset sebagai WITA, juga bila ponsel dulu memakai WIB. Tidak ada koreksi historis atau migrasi Room.
+
 **Perbaikan koleksi 2026-11-18 (data tidak terbaca setelah 10 menit pemakaian):** ada empat penyebab, semuanya sudah diperbaiki.
 
 - `collectAppUsage()` dulu langsung gagal `"No active class schedule"` bila tidak ada kelas berjalan, jadi Beranda kosong di luar jam kuliah. Sekarang tanpa kelas aktif ia mengoleksi pemakaian sejak 00:00 WITA sampai sekarang dan menulis baris `scheduleId = null`; dengan kelas aktif tetap memakai jendela kelas seperti sebelumnya.
@@ -118,7 +120,7 @@ Pemetaan JSON di `Dtos.kt` harus cocok dengan schema server: `logs`, `locations`
 - Session preferences mendukung pemulihan service; BootReceiver/keep-alive tidak boleh membangkitkan sesi pengguna yang sudah logout.
 - NotificationScheduler: reminder pagi 07:00, sync 21:45, auto-sync 22:00 WITA, reminder kelas, mulai monitoring. Worker kelas menjadwalkan ulang minggu berikutnya, mulai tepat jam kelas.
 - Background SOT tiap 4 jam + keep-alive terpisah. WorkManager tunduk pada constraint/OS; jam target bukan jaminan.
-- Topic keluar: `students/{studentId}/logs` dan `students/{studentId}/location`. `MqttPushClient` berlangganan `dashboard/broadcast`. Broker primary/fallback dari config server.
+- Topic keluar: `students/{studentId}/logs` dan `students/{studentId}/location`. `MqttPushClient` memakai Paho `MqttAsyncClient` dan berlangganan `dashboard/broadcast`. Broker dari config server; fallback terkonfigurasi dipakai pada percobaan berikutnya setelah tiga kegagalan primary berturut-turut. Menunggu config/backoff tidak dihitung sebagai kegagalan. Jeda 2/4/8/15/30 detik lalu tetap 30; koneksi dan subscribe sukses mereset penghitung dan jeda.
 - Production menolak downgrade transport tidak aman. Kredensial broker di APK bisa diekstrak; bukan identitas otorisasi per mahasiswa.
 - Telemetri MQTT memakai envelope HMAC: `monitorung-mqtt-v1\n{topic}\n{sent_at}\n{payload}`, kunci refresh token terenkripsi. Server menolak pesan tanpa signature, sesi dicabut, atau selisih jam >300 detik. HTTP batch tetap memulihkan data pending. Signature bukan isolasi baca topik.
 - `TokenAuthenticator` refresh 401 dengan Mutex. Hanya penolakan refresh 401 yang menghapus token; 429/5xx/jaringan mempertahankannya. Offline cache hanya bila akun/token lengkap dan validasi server <24 jam. Instalasi lama tanpa timestamp harus online sekali. Logging HTTP debug hanya BASIC, release NONE.
@@ -173,6 +175,8 @@ APK: `app/build/outputs/apk/prod/release/` (arm64, armv7, x86_64, universal). AA
 Test yang relevan:
 
 - `data/push/MqttSignatureTest.kt` — signature backend, pengikatan topik/payload/waktu/sesi.
+- `data/push/MqttRetryPolicyTest.kt` — ambang fallback, backoff, dan reset setelah sukses.
+- `data/remote/dto/LocationLogMappingTest.kt` — waktu UTC identik di WIB/WITA dan replay HTTP baris lama tanpa mengubah kunci.
 - `data/snapshot/ClassUsageWindowTest.kt` — dua kelas, jeda, restart, pecahan menit, batas akhir.
 - `data/snapshot/UsageAcknowledgementTest.kt` — ACK snapshot lama, timestamp bertabrakan.
 - `data/snapshot/UsageSnapshotStoreTest.kt` — delta, reset, cumulative.
@@ -185,6 +189,12 @@ Test yang relevan:
 Perubahan izin/background/GPS/baterai butuh perangkat nyata; unit test tidak membuktikan perilaku OEM, Doze, geofence, atau foreground service.
 
 ## Status rilis
+
+Build lokal `testProdDebugUnitTest assembleProdRelease --offline` pada 2026-11-23 menghasilkan empat APK **0.32.3 (versionCode 36)** di `app/build/outputs/apk/prod/release/`; 44 unit test 0 gagal, keempat APK lolos `apksigner verify` dan ditandatangani sertifikat yang sama (`SHA-256 4e8a8649…`) sehingga bisa memasang sebagai update di atas 0.32.2. Arsip + `SHA256SUMS.txt` di `/home/terio-op/Downloads/MonitorUNG-0.32.3/`. Belum dipublikasikan dan belum diuji di perangkat.
+
+**Pin sertifikat diperbaiki 2026-11-23.** Leaf `monitorterop.my.id` diperbarui 2026-11-21 (issuer berubah ke Let's Encrypt **YE1**, berlaku sampai 2027-02-19), sementara `AppModule.kt` masih memaku SPKI leaf lama dan intermediate YE2 — keduanya tidak ada di chain, sehingga `CertificatePinner` menolak semua request HTTPS (APK 0.32.2 yang beredar ikut terdampak sejak 21 Nov). Pin sekarang di intermediate: primary YE1 `sha256/brzvtCEL…`, backup YE2 `sha256/s/tdAOmU…`; pin leaf dihapus agar renew ~90 hari tidak memutus aplikasi. Nilai ini hardcoded di `AppModule.kt` (`private const val`), bukan dari `keystore.properties`/env. Sudah dipastikan string pin baru ada di `classes*.dex` keempat APK.
+
+Source Android saat ini hanya mengantrekan snapshot penggunaan dengan `schedule_id` untuk upload HTTP. Ringkasan gabungan tanpa jadwal tetap di Room untuk tampilan lokal; Histori mengelompokkan baris per tanggal dan menampilkan status `LOCAL` bila hari itu tidak punya baris kelas. Histori Android tetap membaca Room. Endpoint histori server sudah dideklarasikan, tetapi belum dikonsumsi: sebelum mengaktifkannya, daftarkan adapter Gson berdasarkan `type`, uji respons campuran dengan R8, dan gunakan `log_id` opsional hanya sebagai kunci tampilan, bukan `client_id`. Pagination server berlaku atas daftar gabungan; lanjutkan dengan `offset + items.size` tanpa menggabungkan kelas berdasarkan tanggal saja.
 
 APK **0.32.2 (versionCode 35)** signed dengan sertifikat yang sama (`SHA-256 4e8a8649…`), empat ABI + `SHA256SUMS.txt` di `/home/terio-op/Downloads/MonitorUNG-0.32.2/`. Folder lama `MonitorUNG-0.30.0/` dibiarkan utuh. Build 0.32.2 memuat perbaikan request jadwal: `ScheduleRequestCreateDto` dan `ScheduleRequestDto` memakai `@SerializedName` snake_case (tanpa itu Gson mengirim camelCase dan backend membalas 422). Verifikasi: `testProdDebugUnitTest` 40 test 0 gagal, `lintProdRelease` 2 temuan `UseKtx` (informational, bukan error), `apksigner` cocok di keempat APK, `sha256sum -c` OK. Build prod memakai kredensial MQTT asli dari `.env.production` (via env, bukan placeholder). **Belum dipublikasikan** ke `website/public/downloads/`; pengguna memasang manual. Unduhan publik di website masih 0.29.1 dan direktori `/downloads/` di VPS saat ini kosong.
 

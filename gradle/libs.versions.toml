@@ -45,9 +45,6 @@ okhttp = "5.5.1"
 # MQTT
 paho = "1.2.5"
 
-# Round 27 — Firebase Cloud Messaging
-firebaseMessaging = "24.1.2"
-
 # Background work
 workManager = "2.12.0"
 
@@ -60,9 +57,6 @@ playServicesLocation = "21.4.0"
 
 # Coroutines
 coroutines = "1.11.0"
-
-# Accompanist
-accompanistPermissions = "0.37.3"
 
 # Biometric
 biometric = "1.1.0"
@@ -120,7 +114,6 @@ okhttp-logging-interceptor = { module = "com.squareup.okhttp3:logging-intercepto
 
 # MQTT
 paho-mqtt = { module = "org.eclipse.paho:org.eclipse.paho.client.mqttv3", version.ref = "paho" }
-firebase-messaging = { module = "com.google.firebase:firebase-messaging-ktx", version.ref = "firebaseMessaging" }
 
 # Background work
 androidx-work-runtime-ktx = { module = "androidx.work:work-runtime-ktx", version.ref = "workManager" }
@@ -136,9 +129,6 @@ play-services-location = { module = "com.google.android.gms:play-services-locati
 kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
 kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
 kotlinx-coroutines-play-services = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-play-services", version.ref = "coroutines" }
-
-# Accompanist
-accompanist-permissions = { module = "com.google.accompanist:accompanist-permissions", version.ref = "accompanistPermissions" }
 
 # Biometric
 androidx-biometric = { module = "androidx.biometric:biometric", version.ref = "biometric" }
@@ -217,4 +207,3 @@ android-application = { id = "com.android.application", version.ref = "agp" }
 kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
 hilt = { id = "com.google.dagger.hilt.android", version.ref = "hilt" }
 ksp = { id = "com.google.devtools.ksp", version.ref = "ksp" }
-google-services = { id = "com.google.gms.google-services", version = "4.6.0" }

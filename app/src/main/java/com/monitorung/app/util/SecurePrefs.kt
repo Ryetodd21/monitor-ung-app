@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Factory for [EncryptedSharedPreferences] using AES256-GCM values +
@@ -26,17 +27,20 @@ import androidx.security.crypto.MasterKey
 object SecurePrefs {
 
     private val KEY_SCHEME = MasterKey.KeyScheme.AES256_GCM
+    private val cache = ConcurrentHashMap<String, SharedPreferences>()
 
-    fun get(context: Context, name: String): SharedPreferences {
-        val masterKey = MasterKey.Builder(context)
-            .setKeyScheme(KEY_SCHEME)
-            .build()
-        return EncryptedSharedPreferences.create(
-            context,
-            name,
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-        )
-    }
+    fun get(context: Context, name: String): SharedPreferences =
+        cache.computeIfAbsent(name) {
+            val appContext = context.applicationContext
+            val masterKey = MasterKey.Builder(appContext)
+                .setKeyScheme(KEY_SCHEME)
+                .build()
+            EncryptedSharedPreferences.create(
+                appContext,
+                name,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+            )
+        }
 }

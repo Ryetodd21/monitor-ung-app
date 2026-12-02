@@ -1,5 +1,37 @@
 package com.monitorung.app.util
 
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
+
+private val SCHEDULE_TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("H:mm[:ss]")
+
+/** Parse schedule times tolerantly ("8:00", "08.00", "08:00:00"). */
+fun parseScheduleTime(raw: String): LocalTime? = runCatching {
+    LocalTime.parse(raw.trim().replace('.', ':'), SCHEDULE_TIME_FORMATTER)
+}.getOrNull()
+
+fun getBatteryLevel(context: Context): Int = try {
+    val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+    val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+    if (level >= 0 && scale > 0) level * 100 / scale else 100
+} catch (_: Exception) {
+    100
+}
+
+fun isDeviceCharging(context: Context): Boolean = try {
+    val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+    status == BatteryManager.BATTERY_STATUS_CHARGING ||
+        status == BatteryManager.BATTERY_STATUS_FULL
+} catch (_: Exception) {
+    false
+}
+
 object AppCategorizer {
 
     // ─── Social Media ────────────────────────────────────────────────────────────
@@ -69,13 +101,9 @@ object AppCategorizer {
         "com.ea.game.fifamobile_row",
         "com.ea.game.nfs14_row", "com.ea.game.nfs15_row",
 
-        // Indonesian popular
-        "com.tokopedia.tkpd", // not game but distracts — excluded
-
         // Other popular
         "com.nianticlabs.pokemongo",
         "com.innersloth.amongus", "com.innersloth.AmongUs",
-        "com.zhiliaoapp.musically.go", // TikTok Lite
         "com.miniclip.eightballpool",
         "com.miniclip.plagueinc",
         "com.miniclip.subway", // Subway Surfers

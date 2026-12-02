@@ -61,21 +61,6 @@
             android:exported="false"
             android:foregroundServiceType="location" />
 
-        <!-- Round 27 — Firebase Cloud Messaging (FCM) service.
-             Receives FCM token refresh events and data messages. The
-             service is auto-registered by the firebase-messaging library;
-             we declare it here so the OS knows which class handles FCM
-             intents. With a placeholder google-services.json, the OS
-             still invokes the service on token-refresh events but the
-             server-side call fails silently. -->
-        <service
-            android:name=".data.push.FCMService"
-            android:exported="false">
-            <intent-filter>
-                <action android:name="com.google.firebase.MESSAGING_EVENT" />
-            </intent-filter>
-        </service>
-
         <!-- Boot Receiver -->
         <receiver
             android:name=".receiver.BootReceiver"
@@ -86,15 +71,6 @@
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
             </intent-filter>
         </receiver>
-
-        <!-- Round 28: Geofence BroadcastReceiver. Replaces 45-minute Fused
-             Location polling for campus-boundary detection. The receiver
-             is exported=false because the system delivers GeofenceEvent
-             pending intents; we never accept third-party events here. -->
-        <receiver
-            android:name=".receiver.GeofenceReceiver"
-            android:enabled="true"
-            android:exported="false" />
 
         <!-- WorkManager Initialization -->
         <provider

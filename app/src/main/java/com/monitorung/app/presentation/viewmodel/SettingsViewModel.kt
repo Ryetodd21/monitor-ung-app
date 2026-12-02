@@ -52,6 +52,8 @@ class SettingsViewModel @Inject constructor(
             initialValue = null,
         )
 
+    val mqttConnected = mqttPushClient.isConnected
+
     init {
         viewModelScope.launch {
             usageRepository.getSyncState().collect { state ->
@@ -84,7 +86,7 @@ class SettingsViewModel @Inject constructor(
             // FIX H3: pass actual studentId instead of null so only the current
             // user's data is deleted. null was triggering scheduleDao.deleteAllTables()
             // (no WHERE clause) which wiped ALL students on shared devices.
-            val studentId = authRepository.getCurrentUser().first()?.studentId ?: return@launch
+            val studentId = authRepository.awaitStudentId() ?: return@launch
             database.clearAllData(studentId)
             _dataDeleted.value = true
         }

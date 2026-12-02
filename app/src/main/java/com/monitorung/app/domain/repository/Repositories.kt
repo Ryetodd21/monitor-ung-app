@@ -2,6 +2,7 @@ package com.monitorung.app.domain.repository
 
 import com.monitorung.app.domain.model.*
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 
 interface AuthRepository {
     suspend fun login(nim: String, password: String): Result<User>
@@ -11,6 +12,7 @@ interface AuthRepository {
     suspend fun logout()
     fun isLoggedIn(): Flow<Boolean>
     fun getCurrentUser(): Flow<User?>
+    suspend fun awaitStudentId(): String? = getCurrentUser().first()?.studentId
     fun getAccessToken(): String?
     fun getRefreshToken(): String?
     suspend fun offlineAccessExpiresAt(): Long?
@@ -25,8 +27,6 @@ interface AuthRepository {
     suspend fun changePassword(currentPassword: String, newPassword: String): Result<Unit>
     suspend fun setBiometricEnabled(enabled: Boolean)
     fun isBiometricEnabled(): Flow<Boolean>
-    /** Cancel background coroutine scopes. Call when repository is being destroyed. */
-    fun close()
 }
 
 interface ScheduleRepository {
@@ -35,7 +35,8 @@ interface ScheduleRepository {
     fun getAllSchedules(): Flow<List<Schedule>>
     fun getSchedulesByDay(dayOfWeek: Int): Flow<List<Schedule>>
     suspend fun getCurrentClass(): Schedule?
-    suspend fun isCurrentlyInClass(): Boolean
+    /** Jadwal aktif milik user yang sedang login, dari cache Room. */
+    suspend fun getActiveScheduleById(scheduleId: String): Schedule?
     suspend fun getDirectory(): Result<Pair<List<SubjectItem>, List<LecturerItem>>>
     suspend fun deleteSchedule(scheduleId: String): Result<Unit>
 }
@@ -85,6 +86,13 @@ interface UsageRepository {
     fun getSyncState(): Flow<SyncState>
 }
 
+data class CampusGeofence(
+    val id: String?,
+    val latitude: Double,
+    val longitude: Double,
+    val radiusMeters: Int,
+)
+
 interface CampusConfigRepository {
     suspend fun fetchConfig(): Result<Unit>
     fun getCampusLat(): Double
@@ -97,6 +105,8 @@ interface CampusConfigRepository {
      */
     fun getMqttBrokerUrlFallback(): String
     fun getCampusId(): String?
+    fun getCampusGeofence(campusId: String?): CampusGeofence =
+        CampusGeofence(getCampusId(), getCampusLat(), getCampusLon(), getGeofenceRadiusMeters())
 }
 
 data class ScheduleRequest(

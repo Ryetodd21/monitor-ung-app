@@ -42,6 +42,7 @@ import com.monitorung.app.presentation.ui.screens.splash.LoginScreen
 import com.monitorung.app.presentation.ui.util.DeviceFormFactor
 import com.monitorung.app.presentation.ui.util.contentMaxWidthDp
 import com.monitorung.app.presentation.ui.util.formFactor
+import com.monitorung.app.presentation.viewmodel.LoginViewModel
 import com.monitorung.app.presentation.viewmodel.OnboardingViewModel
 import kotlinx.coroutines.launch
 
@@ -80,6 +81,7 @@ private fun slideOutRight() = slideOutHorizontally(animationSpec = EaseIn) { it 
 @Composable
 fun AppNavigation(
     windowSizeClass: WindowSizeClass,
+    loginViewModel: LoginViewModel,
     onLogout: () -> Unit,
 ) {
     val navController = rememberNavController()
@@ -166,6 +168,7 @@ fun AppNavigation(
                     Box(modifier = Modifier.widthIn(max = maxContentWidth.dp)) {
                         MainNavHostContent(navController, onLogout) {
                             SettingsScreen(
+                                loginViewModel = loginViewModel,
                                 onLogout = onLogout,
                                 onProfileClick = { navController.navigate("profile") },
                                 onHomeClick = { navController.navigate(Screen.Home.route) { popUpTo(navController.graph.findStartDestination().id) { saveState = true }; launchSingleTop = true; restoreState = true } }
@@ -182,6 +185,7 @@ fun AppNavigation(
                 showProfile = showProfile,
                 onShowProfile = { showProfile = true },
                 onDismissProfile = { showProfile = false },
+                loginViewModel = loginViewModel,
                 onLogout = onLogout,
                 paddingValues = paddingValues,
                 maxContentWidth = maxContentWidth,
@@ -211,6 +215,7 @@ private fun SwipeableBottomNav(
     showProfile: Boolean,
     onShowProfile: () -> Unit,
     onDismissProfile: () -> Unit,
+    loginViewModel: LoginViewModel,
     onLogout: () -> Unit,
     paddingValues: PaddingValues,
     maxContentWidth: Int,
@@ -238,6 +243,7 @@ private fun SwipeableBottomNav(
                 Screen.Schedule -> ScheduleScreen()
                 Screen.History -> HistoryScreen()
                 Screen.Settings -> SettingsScreen(
+                    loginViewModel = loginViewModel,
                     onLogout = onLogout,
                     onProfileClick = onShowProfile,
                     onHomeClick = {

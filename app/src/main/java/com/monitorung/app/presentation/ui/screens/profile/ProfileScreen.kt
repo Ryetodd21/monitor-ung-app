@@ -556,6 +556,14 @@ private fun PasswordChangeDialog(
                     visualTransformation = PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
+                    isError = newPass.isNotEmpty() && newPass.length !in 8..128,
+                    supportingText = {
+                        if (newPass.isNotEmpty() && newPass.length < 8) {
+                            Text("Password minimal 8 karakter", color = MaterialTheme.colorScheme.error)
+                        } else if (newPass.length > 128) {
+                            Text("Password maksimal 128 karakter", color = MaterialTheme.colorScheme.error)
+                        }
+                    },
                     shape = RoundedCornerShape(RadiusS)
                 )
                 OutlinedTextField(
@@ -578,7 +586,7 @@ private fun PasswordChangeDialog(
         confirmButton = {
             TextButton(
                 onClick = { onConfirm(current, newPass) },
-                enabled = !isSaving && current.isNotEmpty() && newPass.length >= 6 && newPass == confirmPass
+                enabled = !isSaving && current.isNotEmpty() && newPass.length in 8..128 && newPass == confirmPass
             ) {
                 Text(stringResource(if (isSaving) R.string.profile_save_in_progress else R.string.profile_change_password))
             }

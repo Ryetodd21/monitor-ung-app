@@ -5,9 +5,14 @@ import android.content.Context
 import androidx.hilt.work.HiltWorker
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import com.monitorung.app.data.local.dao.AppUsageLogDao
+import com.monitorung.app.data.local.dao.LocationLogDao
 import com.monitorung.app.domain.model.ClassSession
+import com.monitorung.app.domain.repository.AuthRepository
+import com.monitorung.app.domain.repository.ScheduleRepository
 import com.monitorung.app.util.AppConstants
 import com.monitorung.app.util.SecurePrefs
+import com.monitorung.app.util.SessionPrefsKeys
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
 
@@ -21,7 +26,7 @@ class MorningNotificationWorker @AssistedInject constructor(
 
     override suspend fun doWork(): Result {
         monitoringManager.showMorningNotification()
-        notificationScheduler.scheduleMorningNotification()
+        notificationScheduler.scheduleMorningNotification(forTomorrow = true)
         return Result.success()
     }
 }
@@ -32,10 +37,13 @@ class ClassReminderWorker @AssistedInject constructor(
     @Assisted params: WorkerParameters,
     private val monitoringManager: SmartMonitoringManager,
     private val notificationScheduler: NotificationScheduler,
+    private val scheduleRepository: ScheduleRepository,
 ) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result {
         val scheduleId = inputData.getString("schedule_id") ?: return Result.failure()
+        // Jadwal dihapus/dinonaktifkan sejak worker dipasang: berhenti, jangan re-arm.
+        if (scheduleRepository.getActiveScheduleById(scheduleId) == null) return Result.success()
         val session = ClassSession(
             scheduleId = scheduleId,
             courseName = inputData.getString("course_name") ?: "",
@@ -45,6 +53,7 @@ class ClassReminderWorker @AssistedInject constructor(
             endTime = inputData.getString("end_time") ?: "",
             startTimestamp = inputData.getLong("start_timestamp", System.currentTimeMillis()),
             endTimestamp = inputData.getLong("end_timestamp", System.currentTimeMillis()),
+            campusId = inputData.getString("campus_id"),
         )
         monitoringManager.showClassReminderNotification(session)
         // One-shot work never repeats. Re-arm for next week before returning —
@@ -60,10 +69,12 @@ class ClassStartWorker @AssistedInject constructor(
     @Assisted params: WorkerParameters,
     private val monitoringManager: SmartMonitoringManager,
     private val notificationScheduler: NotificationScheduler,
+    private val scheduleRepository: ScheduleRepository,
 ) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result {
         val scheduleId = inputData.getString("schedule_id") ?: return Result.failure()
+        if (scheduleRepository.getActiveScheduleById(scheduleId) == null) return Result.success()
         val session = ClassSession(
             scheduleId = scheduleId,
             courseName = inputData.getString("course_name") ?: "",
@@ -73,8 +84,12 @@ class ClassStartWorker @AssistedInject constructor(
             endTime = inputData.getString("end_time") ?: "",
             startTimestamp = inputData.getLong("start_timestamp", System.currentTimeMillis()),
             endTimestamp = inputData.getLong("end_timestamp", System.currentTimeMillis()),
+            campusId = inputData.getString("campus_id"),
         )
         monitoringManager.startClassMonitoring(session)
+        // Jangkar foreground agar proses tidak dimatikan selama kelas. Bisa ditolak
+        // OS (FGS dari latar belakang); monitoring in-process di atas tetap jalan.
+        SmartMonitoringService.tryStart(applicationContext)
         // Re-arm for next week — see ClassReminderWorker.
         notificationScheduler.scheduleClassStart(session, minDaysAhead = 7)
         return Result.success()
@@ -97,6 +112,7 @@ class ClassEndWorker @AssistedInject constructor(
             endTime = inputData.getString("end_time") ?: "",
             startTimestamp = inputData.getLong("start_timestamp", 0),
             endTimestamp = inputData.getLong("end_timestamp", 0),
+            campusId = inputData.getString("campus_id"),
         )
         return if (monitoringManager.completeClass(session)) Result.success()
         else if (runAttemptCount >= AppConstants.MAX_WORKER_RETRY_ATTEMPTS) Result.failure()
@@ -109,11 +125,18 @@ class SyncReminderWorker @AssistedInject constructor(
     @Assisted context: Context,
     @Assisted params: WorkerParameters,
     private val monitoringManager: SmartMonitoringManager,
+    private val notificationScheduler: NotificationScheduler,
+    private val authRepository: AuthRepository,
+    private val appUsageLogDao: AppUsageLogDao,
+    private val locationLogDao: LocationLogDao,
 ) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result {
-        val pendingCount = inputData.getInt("pending_count", 0)
+        val pendingCount = authRepository.awaitStudentId()?.let { studentId ->
+            appUsageLogDao.getPendingCount(studentId) + locationLogDao.getPendingCount(studentId)
+        } ?: 0
         monitoringManager.showSyncReminderNotification(pendingCount, minutesUntil22 = 15)
+        notificationScheduler.scheduleSyncReminder(pendingCount, forTomorrow = true)
         return Result.success()
     }
 }
@@ -131,8 +154,8 @@ class AutoSyncWorker @AssistedInject constructor(
         // brings `monitor_prefs` in line with the rest of the storage stack.
         val prefs = SecurePrefs.get(applicationContext, "monitor_prefs")
         val autoSync = prefs.getBoolean("auto_sync_enabled", true)
+        dataSyncManager.scheduleAutoSync(forTomorrow = true)
         if (!autoSync) return Result.success()
-        dataSyncManager.scheduleAutoSync()
         return if (dataSyncManager.syncPendingData()) Result.success()
         else if (runAttemptCount >= AppConstants.MAX_WORKER_RETRY_ATTEMPTS) Result.failure()
         else Result.retry()
@@ -169,9 +192,9 @@ class MonitoringKeepAliveWorker @AssistedInject constructor(
         // Starting the service wakes it up if the OS killed it (e.g. after 1 day
         // of the app not being opened). onTaskRemoved() already handles the
         // swiped-away case; this worker handles the system-killed case.
-        val sessionPrefs = SecurePrefs.get(applicationContext, "monitor_session_prefs")
-        val scheduleId = sessionPrefs.getString("sid", null)
-        val endTs = sessionPrefs.getLong("end_ts", 0L)
+        val sessionPrefs = SecurePrefs.get(applicationContext, SessionPrefsKeys.PREFS_NAME)
+        val scheduleId = sessionPrefs.getString(SessionPrefsKeys.KEY_SID, null)
+        val endTs = sessionPrefs.getLong(SessionPrefsKeys.KEY_END_TS, 0L)
 
         if (scheduleId.isNullOrEmpty()) {
             // No active session — nothing to restore
@@ -187,70 +210,16 @@ class MonitoringKeepAliveWorker @AssistedInject constructor(
 
         // Session is active — start/restart the service so it restores monitoring.
         // START_STICKY tells the OS to recreate the service if it was killed.
-        val intent = android.content.Intent(applicationContext, SmartMonitoringService::class.java).apply {
-            action = SmartMonitoringService.ACTION_START
-        }
-
-        applicationContext.startForegroundService(intent)
+        SmartMonitoringService.tryStart(applicationContext)
         return Result.success()
     }
 }
 
-/**
- * Background SOT collector — runs every 4 hours when class is NOT in session.
- * Uses BatteryBasedSotManager for lightweight collection (screen-on/off tracking
- * + targeted app usage for sosmed/games only).
- * This supplements class-hour monitoring with data from outside class windows.
- */
+/** Legacy no-op worker kept only so existing periodic work entries complete cleanly. */
 @HiltWorker
 class BackgroundSotWorker @AssistedInject constructor(
     @Assisted context: Context,
     @Assisted params: WorkerParameters,
-    private val batteryBasedSotManager: BatteryBasedSotManager,
-    private val scheduleRepository: com.monitorung.app.domain.repository.ScheduleRepository,
 ) : CoroutineWorker(context, params) {
-
-    override suspend fun doWork(): Result {
-        // Usage is sent only by SmartMonitoringManager during an active class.
-        return Result.success()
-
-        // Battery check: skip if critically low battery
-        val batteryLevel = getBatteryLevel()
-        val isCharging = isCharging()
-        if (batteryLevel < 15 && !isCharging) {
-            // FIX H2: cap retries at 3 — battery condition may persist indefinitely
-            // (device unplugged). Don't hammer WorkManager forever.
-            return if (runAttemptCount >= AppConstants.MAX_WORKER_RETRY_ATTEMPTS) Result.success() else Result.retry()
-        }
-
-        return try {
-            batteryBasedSotManager.collectAndPersistOutsideClass()
-            Result.success()
-        } catch (e: Exception) {
-            // FIX H2: cap retries at 3 to prevent infinite loop on DB failures.
-            if (runAttemptCount >= AppConstants.MAX_WORKER_RETRY_ATTEMPTS) Result.failure() else Result.retry()
-        }
-    }
-
-    private fun getBatteryLevel(): Int {
-        return try {
-            val intent = android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED).let {
-                applicationContext.registerReceiver(null, it)
-            }
-            val level = intent?.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1) ?: -1
-            val scale = intent?.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1) ?: -1
-            if (level >= 0 && scale > 0) level * 100 / scale else 100
-        } catch (e: Exception) { 100 }
-    }
-
-    private fun isCharging(): Boolean {
-        return try {
-            val intent = android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED).let {
-                applicationContext.registerReceiver(null, it)
-            }
-            val status = intent?.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1) ?: -1
-            status == android.os.BatteryManager.BATTERY_STATUS_CHARGING ||
-                    status == android.os.BatteryManager.BATTERY_STATUS_FULL
-        } catch (e: Exception) { false }
-    }
+    override suspend fun doWork(): Result = Result.success()
 }

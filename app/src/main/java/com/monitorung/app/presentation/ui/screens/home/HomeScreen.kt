@@ -48,11 +48,8 @@ fun HomeScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     LaunchedEffect(lifecycleOwner, viewModel) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            // Koleksi berkala: sebelumnya data hanya diambil sekali saat layar dibuka,
-            // jadi pemakaian baru tidak pernah muncul sampai app dibuka ulang.
-            // refreshServerStatus sekaligus menjaga indikator offline tetap akurat.
+            viewModel.refreshServerStatus()
             while (true) {
-                viewModel.refreshServerStatus()
                 viewModel.refreshUsage()
                 delay(60_000)
             }
@@ -253,145 +250,6 @@ fun HomeScreen(
 }
 
 // ─── Content composables ──────────────────────────────────────────────────────
-
-@Composable
-private fun StatusCardContent(
-    pendingCount: Int,
-    lastSync: Long?,
-    onSyncClick: () -> Unit,
-    isSyncing: Boolean
-) {
-    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = stringResource(R.string.home_sync_status),
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold
-            )
-            Box(contentAlignment = Alignment.Center) {
-                // papercard-style progress ring — only shows when actively syncing
-                if (isSyncing) {
-                    ProgressRing(
-                        progress = 0.65f,
-                        size = 40.dp,
-                        strokeWidth = 3.dp,
-                        color = ChartBlue,
-                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clickable(enabled = !isSyncing, onClick = onSyncClick),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    FilledTonalButton(
-                        onClick = onSyncClick,
-                        enabled = !isSyncing,
-                        shape = RoundedCornerShape(RadiusS2),
-                        modifier = Modifier.size(32.dp),
-                        contentPadding = PaddingValues(0.dp),
-                    ) {
-                        PapercardRefreshIcon(
-                            spinning = isSyncing,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                }
-            }
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            StatusChip(
-                icon = Icons.Default.CloudQueue,
-                label = stringResource(R.string.home_chip_pending),
-                color = if (pendingCount > 0) WarningAmber else ChartTeal,
-                modifier = Modifier.weight(1f),
-            ) {
-                AnimatedCounter(
-                    targetValue = pendingCount,
-                    style = MaterialTheme.typography.titleMedium.copy(
-                        fontWeight = FontWeight.Bold,
-                        color = if (pendingCount > 0) WarningAmber else ChartTeal,
-                    ),
-                )
-            }
-            StatusChip(
-                icon = Icons.Default.Wifi,
-                label = stringResource(R.string.home_mqtt_label),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f),
-                valueSlot = {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        // Animated pulse dot when MQTT status is active
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .clip(RoundedCornerShape(RadiusXXS))
-                                .background(WarningAmber.copy(alpha = 0.8f))
-                        )
-                        Text(
-                            text = stringResource(R.string.home_chip_unavailable),
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                },
-            )
-        }
-
-        if (lastSync != null) {
-            Text(
-                text = stringResource(R.string.home_last_sync, SimpleDateFormat("dd MMM, HH:mm", androidx.compose.ui.platform.LocalConfiguration.current.locales[0]).format(Date(lastSync))),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-    }
-}
-
-@Composable
-private fun StatusChip(
-    icon: ImageVector,
-    label: String,
-    color: Color,
-    modifier: Modifier = Modifier,
-    value: String = "",
-    valueSlot: (@Composable () -> Unit)? = null,
-) {
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(RadiusS2))
-            .background(color.copy(alpha = 0.1f))
-            .padding(12.dp)
-    ) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(icon, contentDescription = null, tint = color, modifier = Modifier.size(14.dp))
-            Column {
-                if (valueSlot != null) {
-                    valueSlot()
-                } else {
-                    Text(text = value, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = color)
-                }
-                Text(text = label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
-    }
-}
 
 @Composable
 private fun UsageSummaryContent(usage: com.monitorung.app.domain.model.TodayAggregate) {
@@ -756,20 +614,16 @@ private fun ScheduleRow(schedule: com.monitorung.app.domain.model.Schedule) {
     }
 }
 
-/** Check if a schedule is currently active based on current time. */
+/** Check if a schedule is currently active (hari dan jam WITA). */
 private fun isScheduleActive(schedule: com.monitorung.app.domain.model.Schedule): Boolean {
-    return try {
-        val cal = java.util.Calendar.getInstance()
-        val nowMinutes = cal.get(java.util.Calendar.HOUR_OF_DAY) * 60 + cal.get(java.util.Calendar.MINUTE)
-        val startParts = schedule.startTime.split(":")
-        val endParts = schedule.endTime.split(":")
-        if (startParts.size < 2 || endParts.size < 2) return false
-        val startMins = startParts[0].toInt() * 60 + startParts[1].toInt()
-        val endMins = endParts[0].toInt() * 60 + endParts[1].toInt()
-        nowMinutes in startMins..endMins
-    } catch (_: Exception) {
-        false
-    }
+    val now = java.time.LocalDateTime.now(java.time.ZoneId.of("Asia/Makassar"))
+    if (schedule.dayOfWeek != now.dayOfWeek.value) return false
+    val start = com.monitorung.app.util.parseScheduleTime(schedule.startTime) ?: return false
+    val end = com.monitorung.app.util.parseScheduleTime(schedule.endTime) ?: return false
+    val nowMinutes = now.hour * 60 + now.minute
+    val startMins = start.hour * 60 + start.minute
+    val endMins = end.hour * 60 + end.minute
+    return nowMinutes in startMins until endMins
 }
 
 // ─── Location Status Card ────────────────────────────────────────────────────

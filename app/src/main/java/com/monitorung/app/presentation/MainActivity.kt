@@ -78,7 +78,10 @@ class MainActivity : FragmentActivity() {
             val loginViewModel: LoginViewModel = hiltViewModel()
             DisposableEffect(loginViewModel) {
                 val observer = LifecycleEventObserver { _, event ->
-                    if (event == Lifecycle.Event.ON_RESUME) loginViewModel.onResume()
+                    if (event == Lifecycle.Event.ON_RESUME) {
+                        com.monitorung.app.util.refreshWitaDate()
+                        loginViewModel.onResume()
+                    }
                 }
                 lifecycle.addObserver(observer)
                 onDispose { lifecycle.removeObserver(observer) }
@@ -140,7 +143,7 @@ class MainActivity : FragmentActivity() {
                                 label = "app_content",
                             ) { state ->
                                 when (state) {
-                                    AppAccessState.LOADING -> {}
+                                    AppAccessState.LOADING -> BrandedSplashContent()
                                     AppAccessState.NEEDS_LOGIN -> {
                                         AuthNavigation(onLogout = { loginViewModel.logout() })
                                     }
@@ -156,6 +159,7 @@ class MainActivity : FragmentActivity() {
                                     AppAccessState.UNLOCKED -> {
                                         AppNavigation(
                                             windowSizeClass = windowSizeClass,
+                                            loginViewModel = loginViewModel,
                                             onLogout = { loginViewModel.logout() }
                                         )
                                     }
@@ -173,22 +177,6 @@ class MainActivity : FragmentActivity() {
 
 @Composable
 private fun BrandedSplashContent() {
-    // Bouncy scale-in animation for the logo
-    val infiniteTransition = rememberInfiniteTransition(label = "splash")
-    val scale by animateFloatAsState(
-        targetValue = 1f,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
-            stiffness = Spring.StiffnessMedium,
-        ),
-        label = "logo_scale",
-    )
-    val alpha by animateFloatAsState(
-        targetValue = 1f,
-        animationSpec = tween(durationMillis = 300),
-        label = "logo_alpha",
-    )
-
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -197,7 +185,7 @@ private fun BrandedSplashContent() {
     ) {
         Box(
             modifier = Modifier
-                .size((80 * scale).dp)
+                .size(80.dp)
                 .clip(RoundedCornerShape(RadiusXL))
                 .background(Brush.linearGradient(GradientBlueTeal)),
             contentAlignment = Alignment.Center,
@@ -205,7 +193,7 @@ private fun BrandedSplashContent() {
             Icon(
                 painter = painterResource(R.drawable.ic_launcher_foreground),
                 contentDescription = null,
-                modifier = Modifier.size((48 * scale).dp),
+                modifier = Modifier.size(48.dp),
                 tint = Color.White,
             )
         }

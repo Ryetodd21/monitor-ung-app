@@ -11,9 +11,7 @@ import com.monitorung.app.data.push.MqttPushClient
 import com.monitorung.app.data.remote.TokenAuthenticator
 import com.monitorung.app.data.remote.api.MonitorUNGApi
 import com.monitorung.app.data.repository.*
-import com.monitorung.app.data.snapshot.UsageSnapshotStore
 import com.monitorung.app.domain.repository.*
-import com.monitorung.app.service.BatteryBasedSotManager
 import com.monitorung.app.service.DataSyncManager
 import com.monitorung.app.service.NotificationScheduler
 import com.monitorung.app.service.SmartMonitoringManager
@@ -77,12 +75,19 @@ object NetworkModule {
     //     | awk '{print "sha256/" $0}'
     //
     // Rotation: update BACKUP first → deploy → test → update PRIMARY → deploy final.
-    // Verified 2026-09-28 against live cert (issued 2026-09-23, expires 2026-12-22).
+    // Verified 2026-11-23 against live chain (leaf issued 2026-11-21, expires 2027-02-19,
+    // issuer YE1). Pins are pinned to the two Let's Encrypt intermediates, not the leaf,
+    // so the ~90-day leaf renewal does not break the app.
     private const val PROD_HOST = "monitorterop.my.id"
-    // Primary: current leaf cert SPKI hash (rotates every ~90 days via LE).
-    private const val PROD_PIN_PRIMARY = "sha256/eCowd58ZQwpQdkruvpUSQINacevQi+YSG64gB2qX8Rg="
-    // Backup: Let's Encrypt YE2 intermediate SPKI hash (stable across leaf rotations).
-    private const val PROD_PIN_BACKUP  = "sha256/s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y="
+
+    internal fun buildCertificatePinner(
+        primary: String = BuildConfig.CERT_PIN_PRIMARY,
+        backup: String = BuildConfig.CERT_PIN_BACKUP,
+    ): CertificatePinner =
+        CertificatePinner.Builder().apply {
+            if (primary.isNotBlank()) add(PROD_HOST, primary)
+            if (backup.isNotBlank()) add(PROD_HOST, backup)
+        }.build()
 
     @Provides
     @Singleton
@@ -108,11 +113,7 @@ object NetworkModule {
         // Certificate pinning: enabled for prod flavor only.
         // Dev flavor has this disabled so debugging with proxies works.
         if (BuildConfig.CERTIFICATE_PINNING_ENABLED) {
-            val certificatePinner = CertificatePinner.Builder()
-                .add(PROD_HOST, PROD_PIN_PRIMARY)
-                .add(PROD_HOST, PROD_PIN_BACKUP)
-                .build()
-            builder.certificatePinner(certificatePinner)
+            builder.certificatePinner(buildCertificatePinner())
         }
 
         return builder.build()
@@ -156,14 +157,16 @@ object DatabaseModule {
 
         // Get or generate passphrase — stored encrypted via EncryptedSharedPreferences (backed by Android Keystore)
         val passphrase: ByteArray = if (encryptedPrefs.contains(KEY_DB_PASSPHRASE)) {
+            val encoded = encryptedPrefs.getString(KEY_DB_PASSPHRASE, null)
+                ?: error("Missing DB passphrase")
             android.util.Base64.decode(
-                encryptedPrefs.getString(KEY_DB_PASSPHRASE, null),
+                encoded,
                 android.util.Base64.NO_WRAP
             )
         } else {
             val random = ByteArray(PASSPHRASE_LENGTH)
             SecureRandom().nextBytes(random)
-            encryptedPrefs.edit {
+            encryptedPrefs.edit(commit = true) {
                 putString(KEY_DB_PASSPHRASE, android.util.Base64.encodeToString(random, android.util.Base64.NO_WRAP))
             }
             random
@@ -240,11 +243,10 @@ object AppModule {
         appUsageLogDao: AppUsageLogDao,
         locationLogDao: LocationLogDao,
         unlockTracker: UnlockTracker,
-        snapshotStore: UsageSnapshotStore,
         mqttPushClient: MqttPushClient,
     ): SmartMonitoringManager = SmartMonitoringManager(
         context, scheduleRepository, campusConfigRepository,
-        authRepository, appUsageLogDao, locationLogDao, unlockTracker, snapshotStore, mqttPushClient
+        authRepository, appUsageLogDao, locationLogDao, unlockTracker, mqttPushClient
     )
 
     @Provides
@@ -265,17 +267,5 @@ object AppModule {
     ): DataSyncManager = DataSyncManager(
         context, api, authRepository,
         appUsageLogDao, locationLogDao, notificationScheduler
-    )
-
-    @Provides
-    @Singleton
-    fun provideBatteryBasedSotManager(
-        @ApplicationContext context: Context,
-        appUsageLogDao: AppUsageLogDao,
-        authRepository: AuthRepository,
-        unlockTracker: UnlockTracker,
-        snapshotStore: UsageSnapshotStore,
-    ): BatteryBasedSotManager = BatteryBasedSotManager(
-        context, appUsageLogDao, authRepository, unlockTracker, snapshotStore
     )
 }

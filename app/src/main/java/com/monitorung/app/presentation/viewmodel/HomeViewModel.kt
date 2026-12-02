@@ -3,7 +3,6 @@ package com.monitorung.app.presentation.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.monitorung.app.domain.model.AppUsageLog
-import com.monitorung.app.domain.model.Gamification
 import com.monitorung.app.domain.model.SyncState
 import com.monitorung.app.domain.model.TodayAggregate
 import com.monitorung.app.domain.model.ThirtyDayAggregate
@@ -13,7 +12,9 @@ import com.monitorung.app.domain.repository.ScheduleRequest
 import com.monitorung.app.domain.repository.ScheduleRequestRepository
 import com.monitorung.app.domain.repository.SubjectItem
 import com.monitorung.app.domain.repository.UsageRepository
+import com.monitorung.app.util.witaDateFlow
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
@@ -32,6 +33,7 @@ data class HomeUiState(
     val isOffline: Boolean = false,
 )
 
+@OptIn(ExperimentalCoroutinesApi::class)
 @HiltViewModel
 class HomeViewModel @Inject constructor(
     private val usageRepository: UsageRepository,
@@ -82,15 +84,15 @@ class HomeViewModel @Inject constructor(
                 _uiState.update { it.copy(recentLocations = locations) }
             }
         }
-        // Hari bisnis memakai WITA, bukan timezone perangkat. `dayOfWeek.value`
-        // sudah ISO (1=Senin…7=Minggu), sama dengan `day_of_week` di Room.
-        // Sebelumnya memakai Calendar perangkat: di luar WITA jadwal "hari ini"
-        // bisa bergeser sehari dan streak ikut salah di batas tengah malam.
-        val todayDow = java.time.LocalDate.now(Gamification.WITA).dayOfWeek.value
+        // Hari bisnis WITA, bukan timezone perangkat, dan ikut berganti saat
+        // tengah malam bila Beranda tetap terbuka. `dayOfWeek.value` sudah ISO
+        // (1=Senin…7=Minggu), sama dengan `day_of_week` di Room.
         viewModelScope.launch {
-            scheduleRepository.getSchedulesByDay(todayDow).collect { schedules ->
-                _uiState.update { it.copy(todaySchedules = schedules) }
-            }
+            witaDateFlow()
+                .flatMapLatest { date -> scheduleRepository.getSchedulesByDay(date.dayOfWeek.value) }
+                .collect { schedules ->
+                    _uiState.update { it.copy(todaySchedules = schedules) }
+                }
         }
     }
 
@@ -110,7 +112,7 @@ class HomeViewModel @Inject constructor(
             _uiState.update { it.copy(isLoading = true) }
             usageRepository.collectAppUsage()
                 .onSuccess {
-                    _uiState.update { it.copy(isLoading = false) }
+                    _uiState.update { it.copy(isLoading = false, error = null) }
                 }
                 .onFailure { e ->
                     _uiState.update { it.copy(isLoading = false, error = e.message) }
@@ -136,7 +138,7 @@ class HomeViewModel @Inject constructor(
             _uiState.update { it.copy(isLoading = true) }
             usageRepository.syncPendingLogs()
                 .onSuccess {
-                    _uiState.update { it.copy(isLoading = false) }
+                    _uiState.update { it.copy(isLoading = false, error = null) }
                     // FIX H5: re-query sync state so the pending count badge updates
                     // immediately instead of waiting for the next Flow emission tick.
                     usageRepository.getSyncState().first().let { state ->
@@ -238,9 +240,14 @@ class ScheduleViewModel @Inject constructor(
     fun loadSchedules() {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true) }
+            val previousIds = scheduleRepository.getAllSchedules().first().map { it.id }.toSet()
             scheduleRepository.fetchSchedules()
-                .onSuccess {
+                .onSuccess { schedules ->
                     _uiState.update { it.copy(isLoading = false) }
+                    // Jadwal yang hilang/berubah di server: lepaskan worker lama lalu
+                    // pasang ulang, tanpa menunggu login berikutnya.
+                    (previousIds - schedules.map { it.id }.toSet()).forEach(notificationScheduler::cancelClassWork)
+                    notificationScheduler.scheduleClassNotifications(schedules)
                     // Re-collect so a pull-to-refresh shows the new rows.
                     selectDay(_uiState.value.selectedDay)
                 }

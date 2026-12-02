@@ -22,102 +22,53 @@ interface AppUsageLogDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(log: AppUsageLogEntity): Long
 
-    /**
-     * Fold [delta] into the existing day's running totals. Round 20 - the
-     * collector computes a per-call delta (since last snapshot reset) and
-     * we ADD it to the existing row's running counters. If no row exists
-     * for `(studentId, logDate)`, insert the delta as the initial day total.
-     *
-     * Always flips `sync_status` to PENDING on update so the next sync
-     * re-sends the day's totals - the server UPSERT then replaces its row
-     * in place, keeping the Android-side and server-side summaries in sync.
-     *
-     * Wrapped in `@Transaction` so the read-modify-write is atomic per
-     * (student_id, log_date). The unique index on the table serializes
-     * concurrent attempts at the SQLite level, but the transaction keeps
-     * the read+write inside one atomic operation - without it, two
-     * collectors calling `accumulateDay` simultaneously could both read
-     * the same `existing` row and double-add the delta.
-     */
-    @Transaction
-    suspend fun accumulateDay(delta: AppUsageLogEntity) {
-        val existing = getByDate(delta.studentId, delta.logDate, delta.scheduleId)
-        if (existing == null) {
-            // First collection of the day - write the delta as the day's
-            // running total directly.
-            insert(delta)
-        } else {
-            // Subsequent collection - add the delta to the existing day's totals.
-            updateById(
-                id = existing.id,
-                logTimestamp = delta.logTimestamp,
-                totalScreenTimeMinutes = existing.totalScreenTimeMinutes + delta.totalScreenTimeMinutes,
-                socialMediaTimeMinutes = existing.socialMediaTimeMinutes + delta.socialMediaTimeMinutes,
-                gameTimeMinutes = existing.gameTimeMinutes + delta.gameTimeMinutes,
-                otherAppTimeMinutes = existing.otherAppTimeMinutes + delta.otherAppTimeMinutes,
-                // unlock_count is a daily running counter (MAX-style, not a delta)
-                unlockCount = maxOf(existing.unlockCount, delta.unlockCount),
-                usedDuringClass = existing.usedDuringClass || delta.usedDuringClass,
-                syncStatus = "PENDING",
-                scheduleId = delta.scheduleId ?: existing.scheduleId,
-                deviceId = delta.deviceId ?: existing.deviceId,
-            )
-        }
-    }
-
     /** Each new absolute snapshot gets a new ID; old upload ACKs cannot acknowledge it. */
     @Transaction
     suspend fun replaceDay(absolute: AppUsageLogEntity) {
         val existing = getByDate(absolute.studentId, absolute.logDate, absolute.scheduleId)
-        if (existing != null) {
-            if (existing.logTimestamp > absolute.logTimestamp) return
-            deleteByPrimaryKey(existing.id)
-        }
+        if (existing != null && existing.logTimestamp > absolute.logTimestamp) return
+        // Delete all matching rows (SQLite UNIQUE treats NULL != NULL for schedule_id = NULL).
+        deleteMatchingDay(absolute.studentId, absolute.logDate, absolute.scheduleId)
         insert(absolute)
     }
 
-    @Query("DELETE FROM app_usage_logs WHERE id = :id")
-    suspend fun deleteByPrimaryKey(id: Long)
+    @Query("DELETE FROM app_usage_logs WHERE student_id = :studentId AND log_date = :logDate AND ((schedule_id = :scheduleId) OR (schedule_id IS NULL AND :scheduleId IS NULL))")
+    suspend fun deleteMatchingDay(studentId: String, logDate: String, scheduleId: String?)
 
     @Query("SELECT * FROM app_usage_logs WHERE student_id = :studentId AND log_date = :date AND ((schedule_id = :scheduleId) OR (schedule_id IS NULL AND :scheduleId IS NULL)) LIMIT 1")
     suspend fun getByDate(studentId: String, date: String, scheduleId: String?): AppUsageLogEntity?
 
     /**
-     * Raw UPDATE on the day's row. Round 20 - only [accumulateDay] calls this.
-     * Updates all day-level aggregate fields in one statement and always
-     * flips sync_status to PENDING (new data means another upload is due).
+     * Satu baris per tanggal (gabungan kelas + luar kelas). Angka memakai MAX karena
+     * baris harian (`schedule_id IS NULL`) sudah memuat total hari itu. Status:
+     * LOCAL bila hari itu tidak punya baris kelas (tidak pernah dikirim ke server).
      */
-    @Query(
-        """
-        UPDATE app_usage_logs
-        SET log_timestamp = :logTimestamp,
-            total_screen_time_minutes = :totalScreenTimeMinutes,
-            social_media_time_minutes = :socialMediaTimeMinutes,
-            game_time_minutes = :gameTimeMinutes,
-            other_app_time_minutes = :otherAppTimeMinutes,
-            unlock_count = :unlockCount,
-            used_during_class = :usedDuringClass,
-            sync_status = :syncStatus,
-            schedule_id = :scheduleId,
-            device_id = :deviceId
-        WHERE id = :id
-        """
-    )
-    suspend fun updateById(
-        id: Long,
-        logTimestamp: Long,
-        totalScreenTimeMinutes: Int,
-        socialMediaTimeMinutes: Int,
-        gameTimeMinutes: Int,
-        otherAppTimeMinutes: Int,
-        unlockCount: Int,
-        usedDuringClass: Boolean,
-        syncStatus: String,
-        scheduleId: String?,
-        deviceId: String?,
-    )
-
-    @Query("SELECT * FROM app_usage_logs WHERE student_id = :studentId ORDER BY log_timestamp DESC LIMIT :limit")
+    @Query("""
+        SELECT
+            MAX(id) AS id,
+            student_id,
+            log_date,
+            MAX(log_timestamp) AS log_timestamp,
+            MAX(total_screen_time_minutes) AS total_screen_time_minutes,
+            MAX(social_media_time_minutes) AS social_media_time_minutes,
+            MAX(game_time_minutes) AS game_time_minutes,
+            MAX(other_app_time_minutes) AS other_app_time_minutes,
+            MAX(unlock_count) AS unlock_count,
+            MAX(used_during_class) AS used_during_class,
+            NULL AS schedule_id,
+            NULL AS device_id,
+            NULL AS idempotency_key,
+            CASE
+                WHEN SUM(schedule_id IS NOT NULL AND sync_status = 'PENDING') > 0 THEN 'PENDING'
+                WHEN SUM(schedule_id IS NOT NULL) > 0 THEN 'SYNCED'
+                ELSE 'LOCAL'
+            END AS sync_status
+        FROM app_usage_logs
+        WHERE student_id = :studentId
+        GROUP BY student_id, log_date
+        ORDER BY log_date DESC
+        LIMIT :limit
+    """)
     fun getRecent(studentId: String, limit: Int = 30): Flow<List<AppUsageLogEntity>>
 
     /**
@@ -146,16 +97,17 @@ interface AppUsageLogDao {
     fun getDayTotals(studentId: String, date: String): Flow<DayTotalsProjection>
 
     /**
-     * Round 20: a single row per (student, date) means "all PENDING" already
-     * covers all days with unsynced totals. The Android client sends ONE row
-     * per day to the server, so `getPending(studentId)` is the canonical
-     * "days I need to push" set. The 100-row limit caps burst syncs.
+     * Hanya baris per kelas yang dikirim ke server. Baris harian
+     * (`schedule_id IS NULL`) adalah ringkasan gabungan untuk tampilan lokal.
      */
-    @Query("SELECT * FROM app_usage_logs WHERE student_id = :studentId AND sync_status = 'PENDING' LIMIT :limit")
+    @Query("SELECT * FROM app_usage_logs WHERE student_id = :studentId AND sync_status = 'PENDING' AND schedule_id IS NOT NULL LIMIT :limit")
     suspend fun getPending(studentId: String, limit: Int = 100): List<AppUsageLogEntity>
 
-    @Query("SELECT COUNT(*) FROM app_usage_logs WHERE student_id = :studentId AND sync_status = 'PENDING'")
+    @Query("SELECT COUNT(*) FROM app_usage_logs WHERE student_id = :studentId AND sync_status = 'PENDING' AND schedule_id IS NOT NULL")
     suspend fun getPendingCount(studentId: String): Int
+
+    @Query("SELECT COUNT(*) FROM app_usage_logs WHERE student_id = :studentId AND sync_status = 'PENDING' AND schedule_id IS NOT NULL")
+    fun observePendingCount(studentId: String): Flow<Int>
 
     @Transaction
     suspend fun markSynced(snapshots: List<AppUsageLogEntity>) {
@@ -169,34 +121,36 @@ interface AppUsageLogDao {
     @Query("UPDATE app_usage_logs SET sync_status = 'SYNCED' WHERE id IN (:ids)")
     suspend fun markSyncedIds(ids: List<Long>)
 
-    @Transaction
-    @Query("DELETE FROM app_usage_logs WHERE student_id = :studentId AND log_timestamp < :threshold AND sync_status = 'PENDING'")
-    suspend fun deleteOldPending(studentId: String, threshold: Long)
-
     @Query("DELETE FROM app_usage_logs WHERE :studentId IS NULL OR student_id = :studentId")
     suspend fun deleteAll(studentId: String? = null)
 
-    @Query("SELECT COUNT(*) FROM app_usage_logs WHERE student_id = :studentId AND log_date = :date")
-    suspend fun countByDate(studentId: String, date: String): Int
-
     /**
-     * 30-day aggregate: total and average metrics across all days with at
-     * least one collection row. Powers the HomeScreen "30 Day Summary" card so
-     * users can see their longer-term trends even when offline.
+     * Ringkasan 30 hari: total per hari diambil dulu (MAX per tanggal, sama
+     * dengan [getDayTotals]) lalu dijumlahkan. SUM langsung atas semua baris
+     * menghitung waktu kelas dua kali (baris kelas + baris harian).
+     * [fromDate] adalah tanggal WITA `yyyy-MM-dd`.
      */
     @Query("""
         SELECT
-            COUNT(DISTINCT log_date) AS active_days,
-            COALESCE(SUM(total_screen_time_minutes), 0) AS total_screen_time_minutes,
-            COALESCE(SUM(social_media_time_minutes), 0) AS social_media_time_minutes,
-            COALESCE(SUM(game_time_minutes), 0) AS game_time_minutes,
-            COALESCE(MAX(unlock_count), 0) AS max_unlock_count,
-            MAX(CASE WHEN used_during_class = 1 THEN 1 ELSE 0 END) AS used_during_class
-        FROM app_usage_logs
-        WHERE student_id = :studentId
-          AND log_date >= date('now', '-30 days', 'localtime')
+            COUNT(*) AS active_days,
+            COALESCE(SUM(day_total), 0) AS total_screen_time_minutes,
+            COALESCE(SUM(day_social), 0) AS social_media_time_minutes,
+            COALESCE(SUM(day_game), 0) AS game_time_minutes,
+            COALESCE(MAX(day_unlock), 0) AS max_unlock_count,
+            COALESCE(SUM(day_in_class), 0) AS used_during_class
+        FROM (
+            SELECT
+                MAX(total_screen_time_minutes) AS day_total,
+                MAX(social_media_time_minutes) AS day_social,
+                MAX(game_time_minutes) AS day_game,
+                MAX(unlock_count) AS day_unlock,
+                MAX(used_during_class) AS day_in_class
+            FROM app_usage_logs
+            WHERE student_id = :studentId AND log_date >= :fromDate
+            GROUP BY log_date
+        )
     """)
-    fun get30DayAggregate(studentId: String): Flow<DayAggregateProjection>
+    fun get30DayAggregate(studentId: String, fromDate: String): Flow<DayAggregateProjection>
 }
 
 @Dao
@@ -216,6 +170,9 @@ interface LocationLogDao {
     @Query("SELECT COUNT(*) FROM location_logs WHERE student_id = :studentId AND sync_status = 'PENDING'")
     suspend fun getPendingCount(studentId: String): Int
 
+    @Query("SELECT COUNT(*) FROM location_logs WHERE student_id = :studentId AND sync_status = 'PENDING'")
+    fun observePendingCount(studentId: String): Flow<Int>
+
     @Query("UPDATE location_logs SET sync_status = 'SYNCED' WHERE id IN (:ids)")
     suspend fun markSynced(ids: List<Long>)
 
@@ -227,6 +184,12 @@ interface LocationLogDao {
      */
     @Query("SELECT * FROM location_logs WHERE student_id = :studentId ORDER BY log_timestamp DESC LIMIT :limit")
     fun getRecent(studentId: String, limit: Int): Flow<List<LocationLogEntity>>
+
+    @Query("SELECT COUNT(*) FROM location_logs WHERE student_id = :studentId AND log_timestamp >= :startMs AND log_timestamp < :endMs")
+    fun observeDayCount(studentId: String, startMs: Long, endMs: Long): Flow<Int>
+
+    @Query("DELETE FROM location_logs WHERE sync_status = 'SYNCED' AND log_timestamp < :cutoffMs")
+    suspend fun deleteOldSynced(cutoffMs: Long)
 
     @Query("DELETE FROM location_logs WHERE :studentId IS NULL OR student_id = :studentId")
     suspend fun deleteAll(studentId: String? = null)
@@ -242,6 +205,9 @@ interface ScheduleDao {
 
     @Query("SELECT * FROM schedules WHERE student_id = :studentId AND day_of_week = :dayOfWeek ORDER BY start_time")
     fun getByDay(studentId: String, dayOfWeek: Int): Flow<List<ScheduleEntity>>
+
+    @Query("SELECT * FROM schedules WHERE student_id = :studentId AND id = :id LIMIT 1")
+    suspend fun getById(studentId: String, id: String): ScheduleEntity?
 
     @Query("DELETE FROM schedules WHERE student_id = :studentId")
     suspend fun deleteAll(studentId: String)

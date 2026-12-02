@@ -59,11 +59,7 @@ class MonitorUNGApplication : Application(), Configuration.Provider {
     }
 
     private fun registerUnlockReceiver() {
-        val filter = IntentFilter().apply {
-            addAction(Intent.ACTION_USER_PRESENT)
-            addAction(Intent.ACTION_SCREEN_ON)
-        }
-        registerReceiver(UnlockReceiver(unlockTracker), filter)
+        registerReceiver(UnlockReceiver(unlockTracker), IntentFilter(Intent.ACTION_USER_PRESENT))
     }
 
     override val workManagerConfiguration: Configuration

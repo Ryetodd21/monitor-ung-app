@@ -32,12 +32,6 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v6
 
-      # google-services.json is gitignored (real Firebase config) but the
-      # google.services plugin hard-fails without it. This checked-in
-      # placeholder keeps CI building; the FCM code stays dormant.
-      - name: Provide placeholder google-services.json
-        run: cp app/google-services.ci.json app/google-services.json
-
       # -PmqttPassword: prod buildTypes throw if it is missing. The value is
       # never used by dev* tasks; it only satisfies configuration-time check.
       - name: Unit tests

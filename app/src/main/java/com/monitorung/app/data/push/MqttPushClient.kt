@@ -6,13 +6,19 @@ import com.google.gson.Gson
 import com.monitorung.app.BuildConfig
 import com.monitorung.app.domain.repository.CampusConfigRepository
 import com.monitorung.app.domain.repository.AuthRepository
-import com.monitorung.app.util.AppConstants
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.eclipse.paho.client.mqttv3.IMqttDeliveryToken
 import org.eclipse.paho.client.mqttv3.IMqttToken
@@ -54,19 +60,12 @@ class MqttPushClient @Inject constructor(
     )
     val events: SharedFlow<MqttEvent> = _events.asSharedFlow()
 
+    private val _isConnected = MutableStateFlow(false)
+    val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
+
     @Volatile private var client: MqttAsyncClient? = null
     @Volatile private var running = false
-    @Volatile private var attempt = 0
-    // Round 27: tracks whether we've escalated to the fallback broker. Reset
-    // when a successful connection completes so the next outage starts at
-    // primary again (otherwise the client would stay on fallback forever
-    // even after primary recovers).
-    @Volatile private var usingFallback = false
-    // How many consecutive primary failures before trying fallback. 3 ≈ 30-90s
-    // of total backoff time (10s + 20s + 30s capped) — fast enough to recover
-    // quickly when the laptop broker is down, slow enough not to flap on a
-    // single dropped connection.
-    private val PRIMARY_FAILURE_THRESHOLD = 3
+    private var loopJob: Job? = null
 
     /**
      * Publish a payload to an MQTT topic. Fire-and-forget — failures are logged
@@ -89,7 +88,7 @@ class MqttPushClient @Inject constructor(
                 val msg = MqttMessage(envelope.toByteArray(Charsets.UTF_8))
                 msg.qos = 1
                 c.publish(topic, msg)
-                Log.d(TAG, "telemetry published")
+                if (BuildConfig.DEBUG) Log.d(TAG, "telemetry published")
             }.onFailure { Log.w(TAG, "publish failed ($topic): ${it.message}") }
         }
     }
@@ -100,24 +99,28 @@ class MqttPushClient @Inject constructor(
      * the user is authenticated AND the feature is enabled in settings.
      *
      * Round 27: auto-fallback to VPS mosquitto. The retry loop tries primary
-     * first; after PRIMARY_FAILURE_THRESHOLD consecutive failures, it switches
+     * first; after three consecutive failures, it switches
      * to the fallback URL (VPS). Once a connection (any) succeeds, the next
      * outage starts at primary again — this prevents the client from staying
      * pinned to a degraded fallback forever.
      */
+    @Synchronized
     fun start(context: Context) {
         if (running) return
         running = true
-        attempt = 0
-        usingFallback = false
-        scope.launch {
+        // Loop lama (sebelum stop()) bisa masih tertahan di delay; batalkan agar
+        // tidak ada dua loop koneksi berjalan bersamaan.
+        loopJob?.cancel()
+        loopJob = scope.launch {
+            val retry = MqttRetryPolicy()
             // Retry loop with exponential backoff. The broker URL can change
             // (admin updated `campus.mqtt_broker_url`), so re-read each cycle.
             while (running) {
                 val fallbackUrl = try {
                     campusConfigRepository.getMqttBrokerUrlFallback()
                 } catch (_: Exception) { "" }
-                val brokerUrl = if (usingFallback && fallbackUrl.isNotBlank()) {
+                val usingFallback = retry.useFallback(fallbackUrl)
+                val brokerUrl = if (usingFallback) {
                     fallbackUrl
                 } else {
                     try {
@@ -125,50 +128,65 @@ class MqttPushClient @Inject constructor(
                     } catch (_: Exception) { null }
                 }
                 if (brokerUrl.isNullOrBlank()) {
-                    delayBackoff()
+                    delay(retry.nextDelayMillis())
                     continue
                 }
+                var cycleClient: MqttAsyncClient? = null
                 try {
-                    connectAndSubscribe(context, brokerUrl)
-                    // Block until client disconnects — `connectAndSubscribe`
-                    // returns only on error or shutdown. Reset backoff so the
-                    // next cycle reconnects immediately.
-                    attempt = 0
-                    usingFallback = false  // primary is healthy again
-                    while (running && client?.isConnected == true) {
-                        kotlinx.coroutines.delay(AppConstants.MQTT_KEEPALIVE_INTERVAL_MS)
-                    }
+                    val lost = CompletableDeferred<Unit>()
+                    cycleClient = connectAndSubscribe(context, brokerUrl, lost)
+                    retry.connected()
+                    // Tunggu callback connectionLost, bukan polling isConnected tiap 2 detik.
+                    lost.await()
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Log.w(TAG, "connect cycle failed (broker=$brokerUrl, usingFallback=$usingFallback): ${e.message}")
-                    // Round 27: if we just failed on the primary broker,
-                    // increment a counter; once it crosses the threshold,
-                    // switch to fallback for the next cycle.
-                    if (!usingFallback) {
-                        attempt++
-                        if (attempt >= PRIMARY_FAILURE_THRESHOLD && fallbackUrl.isNotBlank()) {
-                            usingFallback = true
-                            attempt = 0  // reset backoff for the fallback attempt
-                            Log.w(TAG, "primary broker failed $PRIMARY_FAILURE_THRESHOLD times — switching to fallback $fallbackUrl")
-                        }
-                    } else {
-                        attempt++
-                    }
+                    if (usingFallback) retry.fallbackFailed() else retry.primaryFailed()
+                } finally {
+                    // Siklus berikutnya membuat klien baru; tutup yang lama (juga saat
+                    // dibatalkan stop()) agar tidak tertinggal tetap terhubung.
+                    closeClient(cycleClient ?: pendingClient)
                 }
                 if (!running) return@launch
-                delayBackoff()
+                delay(retry.nextDelayMillis())
             }
         }
     }
 
+    @Synchronized
     fun stop() {
         running = false
-        try {
-            client?.disconnect()
-        } catch (_: Exception) {}
-        client = null
+        loopJob?.cancel()
+        loopJob = null
+        closeClient(client)
+        closeClient(pendingClient)
+        _isConnected.value = false
     }
 
-    private suspend fun connectAndSubscribe(context: Context, brokerUrl: String) {
+    /** Klien yang sedang connect; belum dipublikasikan ke [client] untuk publish(). */
+    @Volatile private var pendingClient: MqttAsyncClient? = null
+
+    private fun closeClient(c: MqttAsyncClient?) {
+        if (c == null) return
+        if (client === c) {
+            client = null
+            _isConnected.value = false
+        }
+        if (pendingClient === c) pendingClient = null
+        try {
+            if (c.isConnected) c.disconnectForcibly(0, 1_000)
+        } catch (_: Exception) {}
+        try {
+            c.close(true)
+        } catch (_: Exception) {}
+    }
+
+    private suspend fun connectAndSubscribe(
+        context: Context,
+        brokerUrl: String,
+        lost: CompletableDeferred<Unit>,
+    ): MqttAsyncClient {
         // Round 26 (P1) — WSS scheme + path:
         // The server returns `wss://mqtt.monitorterop.my.id/mqtt`. For WSS, we
         // MUST pass the full URI including the path (`/mqtt`) to MqttAsyncClient.
@@ -218,7 +236,9 @@ class MqttPushClient @Inject constructor(
         )
         val opts = MqttConnectOptions().apply {
             isCleanSession = true
-            isAutomaticReconnect = true
+            // Reconnect ditangani loop di start() (backoff + fallback). Auto-reconnect
+            // Paho membuat klien lama terus mencoba sendiri di samping klien baru.
+            isAutomaticReconnect = false
             connectionTimeout = 10
             keepAliveInterval = 30
             // Wave 4: password auth. Production broker (mosquitto) is exposed
@@ -237,6 +257,8 @@ class MqttPushClient @Inject constructor(
         mqtt.setCallback(object : MqttCallback {
             override fun connectionLost(cause: Throwable) {
                 Log.w(TAG, "connectionLost: ${cause.message}")
+                _isConnected.value = false
+                lost.complete(Unit)
             }
 
             override fun messageArrived(topic: String?, message: MqttMessage?) {
@@ -265,25 +287,18 @@ class MqttPushClient @Inject constructor(
         })
         // MqttAsyncClient.connect() returns IMqttToken — wait for completion in
         // this suspend function. subscribe() also returns IMqttToken.
-        mqtt.connect(opts).waitForCompletion()
+        // pendingClient: finally di loop tetap bisa menutup klien ini bila
+        // connect/subscribe gagal sebelum fungsi ini kembali.
+        pendingClient = mqtt
+        mqtt.connect(opts).waitForCompletion(15_000)
+        if (BuildConfig.DEBUG) Log.d(TAG, "MQTT connected: broker=$brokerUrl client_id=$clientId")
+        mqtt.subscribe("dashboard/broadcast", 1).waitForCompletion(15_000)
+        pendingClient = null
         client = mqtt
-        // Round 29 audit P1 #9: broker URL + clientId are not secrets
-        // in the strict sense (the JWT is the auth credential), but
-        // leaking them in production logcat gives an attacker the
-        // full connection fingerprint (which broker, which client
-        // instance) — easier to correlate with a leaked topic or
-        // timing side-channel. Move to DEBUG.
-        Log.d(TAG, "MQTT connected: broker=$brokerUrl client_id=$clientId")
-        mqtt.subscribe("dashboard/broadcast", 1).waitForCompletion()
+        _isConnected.value = true
+        return mqtt
     }
 
-    private suspend fun delayBackoff() {
-        // Exponential backoff capped at 30s — gives the broker room to recover
-        // without hammering it during an outage.
-        attempt = (attempt + 1).coerceAtMost(AppConstants.MQTT_BACKOFF_SECONDS.size)
-        val seconds = AppConstants.MQTT_BACKOFF_SECONDS[attempt - 1]
-        kotlinx.coroutines.delay(seconds * 1000L)
-    }
 }
 
 data class MqttEvent(

@@ -71,7 +71,13 @@ data class DayAggregateProjection(
     @ColumnInfo(name = "used_during_class") val usedDuringClass: Int = 0,
 )
 
-@Entity(tableName = "location_logs")
+@Entity(
+    tableName = "location_logs",
+    indices = [
+        Index(value = ["student_id", "sync_status"]),
+        Index(value = ["student_id", "log_timestamp"]),
+    ]
+)
 data class LocationLogEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     @ColumnInfo(name = "student_id") val studentId: String,

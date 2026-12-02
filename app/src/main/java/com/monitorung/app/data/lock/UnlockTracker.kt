@@ -5,9 +5,8 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.monitorung.app.util.SecurePrefs
 import dagger.hilt.android.qualifiers.ApplicationContext
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.time.LocalDate
+import java.time.ZoneId
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -23,8 +22,7 @@ import javax.inject.Singleton
  * The counter is implicitly reset when the stored date no longer matches
  * today — no midnight alarm needed (we read lazily on every [getTodayCount]).
  *
- * Receives events from [com.monitorung.app.receiver.UnlockReceiver] listening for
- * `Intent.ACTION_USER_PRESENT` and `Intent.ACTION_SCREEN_ON`.
+ * Receives `Intent.ACTION_USER_PRESENT` from [com.monitorung.app.receiver.UnlockReceiver].
  */
 @Singleton
 class UnlockTracker @Inject constructor(
@@ -39,11 +37,14 @@ class UnlockTracker @Inject constructor(
     // SecurePrefs returns EncryptedSharedPreferences (AES256-GCM via Keystore).
     // The returned type is SharedPreferences so call sites stay unchanged.
     private val prefs: SharedPreferences = SecurePrefs.get(context, PREFS)
-    private val dateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+    private val witaZone: ZoneId = ZoneId.of("Asia/Makassar")
+
+    private fun todayWita(): String = LocalDate.now(witaZone).toString()
 
     /** Record one unlock. Resets the counter if the stored day is not today. */
+    @Synchronized
     fun recordUnlock() {
-        val today = dateFormat.format(Date())
+        val today = todayWita()
         val storedDate = prefs.getString(KEY_DATE, null)
         val newCount = if (today == storedDate) prefs.getInt(KEY_COUNT, 0) + 1 else 1
         prefs.edit {
@@ -53,13 +54,15 @@ class UnlockTracker @Inject constructor(
     }
 
     /** Unlocks since the most recent local midnight. Returns 0 if the stored date is not today. */
+    @Synchronized
     fun getTodayCount(): Int {
-        val today = dateFormat.format(Date())
+        val today = todayWita()
         val stored = prefs.getString(KEY_DATE, null) ?: return 0
         return if (today == stored) prefs.getInt(KEY_COUNT, 0) else 0
     }
 
     /** Clear stored count. Useful for tests and Settings "reset data". */
+    @Synchronized
     fun resetForDay() {
         prefs.edit {
             clear()

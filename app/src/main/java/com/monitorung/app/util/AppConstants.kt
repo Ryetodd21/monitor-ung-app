@@ -24,13 +24,6 @@ object AppConstants {
 
     // ─── MQTT client behavior (see data/push/MqttPushClient.kt) ───────────
     /**
-     * Cadence at which the MQTT client re-checks `isConnected` while
-     * waiting for messages. ~2s is a good balance: low enough to detect
-     * broker-side disconnects promptly, high enough to be battery-friendly.
-     */
-    const val MQTT_KEEPALIVE_INTERVAL_MS = 2000L
-
-    /**
      * Exponential backoff (seconds) used between failed MQTT connect
      * attempts. Capped at 30s to avoid hammering a recovering broker. The
      * backoff cycles through these values then stays at 30s indefinitely.
@@ -58,4 +51,18 @@ object AppConstants {
      * modern Android.
      */
     const val DELETE_SUCCESS_TOAST_DURATION_MS = 3500L
+}
+
+object SessionPrefsKeys {
+    const val PREFS_NAME = "monitor_session_prefs"
+    const val KEY_SID = "sid"
+    const val KEY_STATE = "state"
+    const val KEY_END_TS = "end_ts"
+    const val KEY_START_TS = "start_ts"
+    const val KEY_COURSE = "course"
+    const val KEY_ROOM = "room"
+    const val KEY_DOW = "dow"
+    const val KEY_START_TIME = "start_time"
+    const val KEY_END_TIME = "end_time"
+    const val KEY_CAMPUS_ID = "campus_id"
 }

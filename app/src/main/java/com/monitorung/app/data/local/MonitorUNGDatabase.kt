@@ -14,7 +14,7 @@ import com.monitorung.app.data.local.entity.*
         LocationLogEntity::class,
         ScheduleEntity::class,
     ],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class MonitorUNGDatabase : RoomDatabase() {
@@ -152,12 +152,12 @@ abstract class MonitorUNGDatabase : RoomDatabase() {
                                  LIMIT 1) AS device_id,
                                 -- Mark all folded rows PENDING so the post-migration
                                 -- sync sends the corrected totals to the server.
-                                'PENDING' AS sync_status,
                                 (SELECT idempotency_key FROM `app_usage_logs__old` a5
                                  WHERE a5.student_id = a.student_id
                                    AND a5.log_date = a.log_date
                                  ORDER BY a5.log_timestamp DESC, a5.id DESC
-                                 LIMIT 1) AS idempotency_key
+                                 LIMIT 1) AS idempotency_key,
+                                'PENDING' AS sync_status
                             FROM `app_usage_logs__old` a
                             GROUP BY a.student_id, a.log_date
                             """.trimIndent()
@@ -184,6 +184,12 @@ abstract class MonitorUNGDatabase : RoomDatabase() {
                 override fun migrate(db: SupportSQLiteDatabase) {
                     db.execSQL("DROP INDEX IF EXISTS `index_app_usage_logs_student_id_log_date`")
                     db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_app_usage_logs_student_id_log_date_schedule_id` ON `app_usage_logs` (`student_id`, `log_date`, `schedule_id`)")
+                }
+            },
+            object : Migration(5, 6) {
+                override fun migrate(db: SupportSQLiteDatabase) {
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_location_logs_student_id_sync_status` ON `location_logs` (`student_id`, `sync_status`)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_location_logs_student_id_log_timestamp` ON `location_logs` (`student_id`, `log_timestamp`)")
                 }
             }
         )

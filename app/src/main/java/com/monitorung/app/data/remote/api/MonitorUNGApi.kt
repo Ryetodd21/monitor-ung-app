@@ -15,6 +15,12 @@ interface MonitorUNGApi {
     @POST("api/auth/refresh")
     suspend fun refreshToken(@Body request: RefreshTokenRequest): Response<RefreshTokenResponse>
 
+    @POST("api/auth/logout")
+    suspend fun logout(
+        @Header("Authorization") token: String?,
+        @Body request: RefreshTokenRequest,
+    ): Response<Unit>
+
     @GET("api/users/me")
     suspend fun getMyProfile(@Header("Authorization") token: String): Response<UserProfileDto>
 
@@ -23,17 +29,6 @@ interface MonitorUNGApi {
         @Header("Authorization") token: String,
         @Body request: ProfileUpdateRequest
     ): Response<UserProfileDto>
-
-    // Round 27 — FCM device-token registration. The Android client posts
-    // the latest FCM token here whenever Firebase refreshes it; the
-    // server stores it in users.fcm_token. Send `{"token": ""}` (empty
-    // string) to clear on sign-out so a returned device doesn't keep
-    // receiving push for the previous user.
-    @PUT("api/users/me/fcm-token")
-    suspend fun registerFcmToken(
-        @Header("Authorization") token: String,
-        @Body body: FcmTokenRequest,
-    ): Response<Unit>
 
     @PUT("api/users/me/password")
     suspend fun changeMyPassword(
@@ -75,14 +70,5 @@ interface MonitorUNGApi {
         @Header("Authorization") token: String,
         @Body request: BatchLogRequest
     ): Response<BatchLogResponse>
-
-    @GET("api/logs/history")
-    suspend fun getLogHistory(
-        @Header("Authorization") token: String,
-        @Query("limit") limit: Int = 100,
-        @Query("offset") offset: Int = 0,
-        @Query("from_date") fromDate: String? = null,
-        @Query("to_date") toDate: String? = null,
-    ): Response<LogHistoryResponse>
 
 }

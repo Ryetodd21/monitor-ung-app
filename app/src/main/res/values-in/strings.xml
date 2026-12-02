@@ -52,6 +52,7 @@
     <!-- History -->
     <string name="history_synced">Tersinkron</string>
     <string name="history_pending">Menunggu</string>
+    <string name="history_local_only">Lokal saja</string>
     <string name="history_30_title">Histori 30 Hari</string>
     <string name="history_30_subtitle">Data otomatis terhapus setelah terkirim ke server</string>
     <string name="history_about_title">Tentang Data Ini</string>
@@ -169,6 +170,7 @@
     <string name="settings_mqtt_connection">Koneksi MQTT</string>
     <string name="settings_mqtt_subtitle">Status koneksi real-time</string>
     <string name="settings_mqtt_idle">Terhubung · belum ada event</string>
+    <string name="settings_mqtt_disconnected">Belum terhubung</string>
     <string name="settings_mqtt_log_received">Aktif · log diterima</string>
     <string name="settings_mqtt_training_completed">Aktif · training selesai</string>
     <string name="settings_usage_access">Usage Access</string>

@@ -34,6 +34,7 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.monitorung.app.BuildConfig
 import com.monitorung.app.R
 import com.monitorung.app.presentation.ui.components.BouncySwitch
 import com.monitorung.app.presentation.ui.components.ConfettiBurst
@@ -57,7 +58,7 @@ fun SettingsScreen(
     onLogout: () -> Unit,
     onProfileClick: () -> Unit,
     onHomeClick: () -> Unit,
-    loginViewModel: LoginViewModel = hiltViewModel(),
+    loginViewModel: LoginViewModel,
     themeViewModel: ThemeViewModel = hiltViewModel(),
     settingsViewModel: SettingsViewModel = hiltViewModel(),
 ) {
@@ -68,6 +69,7 @@ fun SettingsScreen(
     val pendingCount by settingsViewModel.pendingCount.collectAsStateWithLifecycle()
     val syncState by settingsViewModel.syncState.collectAsStateWithLifecycle()
     val lastMqttEvent by settingsViewModel.lastMqttEvent.collectAsStateWithLifecycle()
+    val mqttConnected by settingsViewModel.mqttConnected.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     var showLogoutDialog by remember { mutableStateOf(false) }
     var showDeleteDataDialog by remember { mutableStateOf(false) }
@@ -218,6 +220,8 @@ fun SettingsScreen(
                         // triggers a sync / retrain. Events flip it to teal so the
                         // user can see real-time activity without parsing text.
                         val label = when {
+                            !mqttConnected ->
+                                stringResource(R.string.settings_mqtt_disconnected)
                             lastMqttEvent == "log_received" ->
                                 stringResource(R.string.settings_mqtt_log_received)
                             lastMqttEvent == "training_completed" ->
@@ -226,7 +230,11 @@ fun SettingsScreen(
                                 stringResource(R.string.settings_mqtt_idle)
                             else -> lastMqttEvent ?: stringResource(R.string.settings_mqtt_idle)
                         }
-                        val tint = if (lastMqttEvent != null) ChartTeal else Green500
+                        val tint = when {
+                            !mqttConnected -> MaterialTheme.colorScheme.onSurfaceVariant
+                            lastMqttEvent != null -> ChartTeal
+                            else -> Green500
+                        }
                         Text(label, style = MaterialTheme.typography.labelSmall, color = tint)
                     }
                 )
@@ -420,8 +428,8 @@ fun SettingsScreen(
                 SettingsItem(
                     icon = Icons.Default.Info,
                     title = stringResource(R.string.settings_version),
-                    subtitle = stringResource(R.string.settings_version_value),
-                    trailing = { Text(stringResource(R.string.settings_version_value), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    subtitle = "v${BuildConfig.VERSION_NAME}",
+                    trailing = { Text("v${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 )
             }
         }
@@ -506,7 +514,6 @@ fun SettingsScreen(
                 TextButton(
                     onClick = {
                         showLogoutDialog = false
-                        loginViewModel.logout()
                         onLogout()
                     },
                     colors = ButtonDefaults.textButtonColors(contentColor = Red500)
@@ -603,12 +610,7 @@ private fun ThemeOptionChip(label: String, selected: Boolean, modifier: Modifier
 }
 
 // ─── Permission check helpers (mirrors PermissionScreen.kt) ───────────────────
-private fun hasUsageStats(ctx: Context): Boolean {
-    val usm = ctx.getSystemService(Context.USAGE_STATS_SERVICE) as? android.app.usage.UsageStatsManager ?: return false
-    val cal = java.util.Calendar.getInstance()
-    cal.add(java.util.Calendar.DAY_OF_YEAR, -1)
-    return usm.queryUsageStats(android.app.usage.UsageStatsManager.INTERVAL_DAILY, cal.timeInMillis, System.currentTimeMillis()).isNotEmpty()
-}
+private fun hasUsageStats(ctx: Context): Boolean = com.monitorung.app.util.hasUsageStatsPermission(ctx)
 
 private fun hasLocation(ctx: Context): Boolean =
     ctx.checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED

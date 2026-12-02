@@ -56,6 +56,8 @@ fun HistoryScreen(
     val avgDaily = if (uiState.logs.isNotEmpty()) totalScreenTime / uiState.logs.size else 0
     val usedInClass = uiState.logs.count { it.usedDuringClass }
     val pendingLogs = uiState.logs.count { it.syncStatus == SyncStatus.PENDING }
+    // Hari tanpa kelas hanya ringkasan lokal; tidak dihitung sebagai data yang harus diunggah.
+    val uploadableLogs = uiState.logs.count { it.syncStatus != SyncStatus.LOCAL }
 
     // Rumus level/XP/streak yang sama dengan Beranda (Gamification).
     val streakDays = Gamification.streakDays(uiState.logs.map { it.logDate })
@@ -66,7 +68,7 @@ fun HistoryScreen(
     // papercard-style celebration: sekali saja per sesi, bukan tiap kali daftar berubah.
     var showConfetti by remember { mutableStateOf(false) }
     var hasCelebrated by remember { mutableStateOf(false) }
-    val allSyncedTrigger = pendingLogs == 0 && uiState.logs.isNotEmpty()
+    val allSyncedTrigger = pendingLogs == 0 && uploadableLogs > 0
     LaunchedEffect(allSyncedTrigger) {
         if (allSyncedTrigger && !hasCelebrated) {
             hasCelebrated = true
@@ -301,7 +303,7 @@ fun HistoryScreen(
 
         // Sync status summary
         SyncStatusBanner(
-            totalLogs = uiState.logs.size,
+            totalLogs = uploadableLogs,
             syncedLogs = uiState.logs.count { it.syncStatus == SyncStatus.SYNCED },
             pendingLogs = pendingLogs
         )
@@ -526,7 +528,7 @@ private fun HistoryItemContent(log: AppUsageLog) {
         log.logDate
     }
 
-    val isSynced = log.syncStatus == SyncStatus.SYNCED
+    val syncStatus = log.syncStatus
 
     // Gradient for the total time badge based on usage intensity
     val totalMinutes = log.totalScreenTimeMinutes
@@ -614,7 +616,7 @@ private fun HistoryItemContent(log: AppUsageLog) {
             Spacer(modifier = Modifier.weight(1f))
 
             // Sync status indicator
-            SyncStatusBadge(isSynced = isSynced)
+            SyncStatusBadge(status = syncStatus)
         }
     }
 }
@@ -651,13 +653,19 @@ private fun HistoryMetric(
 }
 
 @Composable
-private fun SyncStatusBadge(isSynced: Boolean) {
-    val badgeGradient = if (isSynced) {
-        listOf(SuccessTealSoft, SuccessTealSoft.copy(alpha = 0.7f))
-    } else {
-        listOf(WarningAmberSoft, WarningAmberSoft.copy(alpha = 0.7f))
+private fun SyncStatusBadge(status: SyncStatus) {
+    val isSynced = status == SyncStatus.SYNCED
+    val isLocal = status == SyncStatus.LOCAL
+    val badgeGradient = when {
+        isSynced -> listOf(SuccessTealSoft, SuccessTealSoft.copy(alpha = 0.7f))
+        isLocal -> listOf(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.surfaceVariant)
+        else -> listOf(WarningAmberSoft, WarningAmberSoft.copy(alpha = 0.7f))
     }
-    val badgeColor = if (isSynced) ChartTeal else ChartAmber
+    val badgeColor = when {
+        isSynced -> ChartTeal
+        isLocal -> MaterialTheme.colorScheme.onSurfaceVariant
+        else -> ChartAmber
+    }
 
     Box(
         modifier = Modifier
@@ -670,13 +678,21 @@ private fun SyncStatusBadge(isSynced: Boolean) {
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Icon(
-                imageVector = if (isSynced) Icons.Default.CloudDone else Icons.Default.CloudUpload,
+                imageVector = when {
+                    isSynced -> Icons.Default.CloudDone
+                    isLocal -> Icons.Default.PhoneAndroid
+                    else -> Icons.Default.CloudUpload
+                },
                 contentDescription = null,
                 tint = badgeColor,
                 modifier = Modifier.size(12.dp)
             )
             Text(
-                text = stringResource(if (isSynced) R.string.history_synced else R.string.history_pending),
+                text = stringResource(when {
+                    isSynced -> R.string.history_synced
+                    isLocal -> R.string.history_local_only
+                    else -> R.string.history_pending
+                }),
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.Medium,
                 color = badgeColor

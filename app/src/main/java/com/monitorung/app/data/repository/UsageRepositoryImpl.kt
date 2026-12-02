@@ -11,11 +11,9 @@ import com.monitorung.app.data.local.entity.AppUsageLogEntity
 import com.monitorung.app.data.local.entity.LocationLogEntity
 import com.monitorung.app.data.lock.UnlockTracker
 import com.monitorung.app.data.remote.api.MonitorUNGApi
-import com.monitorung.app.data.remote.dto.AppUsageLogDto
-import com.monitorung.app.data.remote.dto.BatchLogRequest
-import com.monitorung.app.data.remote.dto.LocationLogDto
-import com.monitorung.app.data.snapshot.UsageSnapshotStore
 import com.monitorung.app.data.snapshot.classUsage
+import com.monitorung.app.service.BatchSyncOutcome
+import com.monitorung.app.service.syncPendingBatches
 import com.monitorung.app.domain.model.AppUsageLog
 import com.monitorung.app.domain.model.DailyUsageBreakdown
 import com.monitorung.app.domain.model.Schedule
@@ -28,16 +26,18 @@ import com.monitorung.app.domain.repository.CampusConfigRepository
 import com.monitorung.app.domain.repository.ScheduleRepository
 import com.monitorung.app.domain.repository.UsageRepository
 import com.monitorung.app.util.AppCategorizer
+import com.monitorung.app.util.parseScheduleTime
+import com.monitorung.app.util.witaDateFlow
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.flowOn
-import java.text.SimpleDateFormat
+import java.time.ZoneId
 import java.util.*
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -52,25 +52,15 @@ class UsageRepositoryImpl @Inject constructor(
     private val scheduleRepository: ScheduleRepository,
     private val campusConfigRepository: CampusConfigRepository,
     private val unlockTracker: UnlockTracker,
-    // Shared per-package UsageStats snapshot. Round 17 fix: previous design
-    // had three collectors each maintaining their own private snapshot map,
-    // causing 2-3× inflation of cumulative totals per day.
-    private val snapshotStore: UsageSnapshotStore,
 ) : UsageRepository {
 
     private val usageStatsManager: UsageStatsManager by lazy {
         context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
     }
 
-    // Pin to WITA (Asia/Makassar) so day-rollover fires at 00:00 WITA
-    // regardless of the user's device TZ (avoids drift while traveling).
-    private val dateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
-        timeZone = UsageSnapshotStore.WITA
-    }
-
     override suspend fun collectAppUsage(): Result<AppUsageLog> {
         return try {
-            if (!hasUsageStatsPermission()) {
+            if (!com.monitorung.app.util.hasUsageStatsPermission(context)) {
                 return Result.failure(Exception("PACKAGE_USAGE_STATS permission not granted"))
             }
 
@@ -102,7 +92,7 @@ class UsageRepositoryImpl @Inject constructor(
             val total = (usage.values.sum() / 60_000).toInt()
             val social = (usage.filterKeys { AppCategorizer.categorize(it) == "social_media" }.values.sum() / 60_000).toInt()
             val game = (usage.filterKeys { AppCategorizer.categorize(it) == "game" }.values.sum() / 60_000).toInt()
-            val studentId = authRepository.getCurrentUser().first()?.studentId
+            val studentId = authRepository.awaitStudentId()
                 ?: return Result.failure(Exception("No logged-in user"))
             val inClass = currentClass != null
             val entity = AppUsageLogEntity(
@@ -116,6 +106,9 @@ class UsageRepositoryImpl @Inject constructor(
                 unlockCount = unlockTracker.getTodayCount(),
                 usedDuringClass = inClass,
                 scheduleId = currentClass?.id,
+                // Baris tanpa jadwal hanya ringkasan gabungan untuk tampilan; server
+                // hanya menerima pemakaian saat kelas.
+                syncStatus = if (currentClass != null) "PENDING" else "LOCAL",
             )
             appUsageLogDao.replaceDay(entity)
             Result.success((appUsageLogDao.getByDate(studentId, date.toString(), currentClass?.id) ?: entity).toDomain())
@@ -149,14 +142,14 @@ class UsageRepositoryImpl @Inject constructor(
      */
     @OptIn(ExperimentalCoroutinesApi::class)
     override fun getTodayAggregate(): Flow<TodayAggregate> {
-        val today = dateFormat.format(Date())
         return authRepository.getCurrentUser()
             .map { it?.studentId ?: "" }
             .distinctUntilChanged()
             .flatMapLatest { studentId ->
                 if (studentId.isEmpty()) {
                     kotlinx.coroutines.flow.flowOf(TodayAggregate.EMPTY)
-                } else {
+                } else witaDateFlow().flatMapLatest { date ->
+                    val today = date.toString()
                     appUsageLogDao.getDayTotals(studentId, today).map { proj ->
                         if (proj.totalScreenTimeMinutes == 0 &&
                             proj.socialMediaTimeMinutes == 0 &&
@@ -182,42 +175,10 @@ class UsageRepositoryImpl @Inject constructor(
 
     override suspend fun syncPendingLogs(): Result<Int> {
         return try {
-            val token = authRepository.getAccessToken()
-                ?: return Result.failure(Exception("No token"))
-
-            val studentId = authRepository.getCurrentUser().first()?.studentId ?: return Result.failure(Exception("No user"))
-            val appUsagePending = appUsageLogDao.getPending(studentId, 100)
-            val locationPending = locationLogDao.getPending(studentId, 100)
-
-            if (appUsagePending.isEmpty() && locationPending.isEmpty()) {
-                return Result.success(0)
-            }
-
-            val request = BatchLogRequest(
-                deviceId = com.monitorung.app.util.installationId(context),
-                idempotencyKey = UUID.randomUUID().toString(),
-                appUsageLogs = appUsagePending.map { it.toDto() },
-                locationLogs = locationPending.map { it.toDto() }
-            )
-
-            val response = api.postBatchLogs("Bearer $token", request)
-            if (response.isSuccessful) {
-                val body = response.body() ?: return Result.failure(Exception("Post batch logs response body is empty"))
-                val syncedIds = body.syncedClientIds.toSet()
-                appUsageLogDao.markSynced(appUsagePending.filter { "usage:${it.id}" in syncedIds })
-                locationLogDao.markSynced(locationPending.filter { "location:${it.id}" in syncedIds }.map { it.id })
-
-                // Persist last-sync timestamp so Settings UI can show
-                // "Tersinkron · X menit lalu". Lives in regular SharedPreferences
-                // (not Encrypted) — this is non-sensitive metadata.
-                context.getSharedPreferences("sync_prefs", Context.MODE_PRIVATE)
-                    .edit {
-                        putLong("last_sync_${studentId}", System.currentTimeMillis())
-                    }
-
-                Result.success(syncedIds.size)
-            } else {
-                Result.failure(Exception("Sync failed: ${response.code()}"))
+            when (val outcome = syncPendingBatches(context, api, authRepository, appUsageLogDao, locationLogDao)) {
+                is BatchSyncOutcome.Synced -> Result.success(outcome.count)
+                BatchSyncOutcome.Unauthorized -> Result.failure(Exception("Sesi habis, silakan masuk ulang"))
+                is BatchSyncOutcome.Failed -> Result.failure(Exception(outcome.message))
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -226,16 +187,21 @@ class UsageRepositoryImpl @Inject constructor(
 
     @OptIn(ExperimentalCoroutinesApi::class)
     override fun getDailyUsageBreakdown(): Flow<DailyUsageBreakdown> {
-        val today = dateFormat.format(Date())
         return authRepository.getCurrentUser()
             .map { it?.studentId ?: "" }
             .distinctUntilChanged()
             .flatMapLatest { studentId ->
                 if (studentId.isEmpty()) {
                     kotlinx.coroutines.flow.flowOf(DailyUsageBreakdown.EMPTY)
-                } else {
-                    appUsageLogDao.getDayTotals(studentId, today).mapLatest {
-                        val schedules = scheduleRepository.getSchedulesByDay(currentDayOfWeek()).first()
+                } else witaDateFlow().flatMapLatest { date ->
+                    val zone = ZoneId.of("Asia/Makassar")
+                    val dayStart = date.atStartOfDay(zone).toInstant().toEpochMilli()
+                    val dayEnd = date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+                    combine(
+                        appUsageLogDao.getDayTotals(studentId, date.toString()),
+                        scheduleRepository.getSchedulesByDay(date.dayOfWeek.value),
+                        locationLogDao.observeDayCount(studentId, dayStart, dayEnd),
+                    ) { _, schedules, _ -> schedules }.mapLatest { schedules ->
                         calculateDailyUsageBreakdown(studentId, schedules)
                     }
                 }
@@ -243,16 +209,12 @@ class UsageRepositoryImpl @Inject constructor(
             .flowOn(kotlinx.coroutines.Dispatchers.IO)
     }
 
-    private fun currentDayOfWeek(): Int = Calendar.getInstance(UsageSnapshotStore.WITA).get(Calendar.DAY_OF_WEEK).let {
-        if (it == Calendar.SUNDAY) 7 else it - 1
-    }
-
     private suspend fun calculateDailyUsageBreakdown(
         studentId: String,
         schedules: List<Schedule>,
     ): DailyUsageBreakdown {
         val now = System.currentTimeMillis()
-        val zone = UsageSnapshotStore.WITA
+        val zone = TimeZone.getTimeZone("Asia/Makassar")
         val calendar = Calendar.getInstance(zone).apply {
             timeInMillis = now
             set(Calendar.HOUR_OF_DAY, 0)
@@ -272,15 +234,28 @@ class UsageRepositoryImpl @Inject constructor(
         val windows = scheduledClasses.map { it.second }
         val events = usageStatsManager.queryEvents(dayStart, now)
         val event = android.app.usage.UsageEvents.Event()
+        val ownPackage = context.packageName
         val foreground = mutableMapOf<String, Long>()
         val intervals = mutableListOf<LongRange>()
         while (events.hasNextEvent()) {
             events.getNextEvent(event)
-            val packageName = event.packageName ?: continue
+            val packageName = event.packageName
             when (event.eventType) {
-                android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED -> foreground[packageName] = event.timeStamp
-                android.app.usage.UsageEvents.Event.ACTIVITY_PAUSED -> foreground.remove(packageName)?.let { start ->
-                    if (event.timeStamp > start) intervals += start..event.timeStamp
+                android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED ->
+                    if (packageName != null && packageName != ownPackage) {
+                        foreground[packageName] = event.timeStamp
+                    }
+                android.app.usage.UsageEvents.Event.ACTIVITY_PAUSED ->
+                    if (packageName != null) {
+                        foreground.remove(packageName)?.let { start ->
+                            if (event.timeStamp > start) intervals += start..event.timeStamp
+                        }
+                    }
+                android.app.usage.UsageEvents.Event.SCREEN_NON_INTERACTIVE -> {
+                    foreground.values.forEach { start ->
+                        if (event.timeStamp > start) intervals += start..event.timeStamp
+                    }
+                    foreground.clear()
                 }
             }
         }
@@ -309,10 +284,6 @@ class UsageRepositoryImpl @Inject constructor(
         )
     }
 
-    private fun parseScheduleTime(value: String): java.time.LocalTime? = runCatching {
-        java.time.LocalTime.parse(value.replace('.', ':').let { if (it.count { c -> c == ':' } == 1) "$it:00" else it })
-    }.getOrNull()
-
     @OptIn(ExperimentalCoroutinesApi::class)
     override fun get30DayAggregate(): Flow<ThirtyDayAggregate> {
         return authRepository.getCurrentUser()
@@ -321,8 +292,8 @@ class UsageRepositoryImpl @Inject constructor(
             .flatMapLatest { studentId ->
                 if (studentId.isEmpty()) {
                     kotlinx.coroutines.flow.flowOf(ThirtyDayAggregate.EMPTY)
-                } else {
-                    appUsageLogDao.get30DayAggregate(studentId).map { proj ->
+                } else witaDateFlow().flatMapLatest { date ->
+                    appUsageLogDao.get30DayAggregate(studentId, date.minusDays(30).toString()).map { proj ->
                         ThirtyDayAggregate(
                             activeDays = proj.activeDays,
                             totalScreenTimeMinutes = proj.totalScreenTimeMinutes,
@@ -358,15 +329,22 @@ class UsageRepositoryImpl @Inject constructor(
 
     @OptIn(ExperimentalCoroutinesApi::class)
     override fun getSyncState(): Flow<SyncState> {
+        // Diamati dari Room: hitungan pending ikut turun setelah sinkron, bukan
+        // hanya saat data user berubah.
         return authRepository.getCurrentUser()
-            .map { user ->
-                val studentId = user?.studentId ?: return@map SyncState(pendingCount = 0)
-                val appPending = appUsageLogDao.getPendingCount(studentId)
-                val locPending = locationLogDao.getPendingCount(studentId)
-                val lastSync = context.getSharedPreferences("sync_prefs", Context.MODE_PRIVATE)
-                    .getLong("last_sync_${studentId}", 0L)
-                    .takeIf { it > 0L }
-                SyncState(pendingCount = appPending + locPending, lastSyncTimestamp = lastSync)
+            .map { it?.studentId }
+            .distinctUntilChanged()
+            .flatMapLatest { studentId ->
+                if (studentId == null) return@flatMapLatest kotlinx.coroutines.flow.flowOf(SyncState(pendingCount = 0))
+                kotlinx.coroutines.flow.combine(
+                    appUsageLogDao.observePendingCount(studentId),
+                    locationLogDao.observePendingCount(studentId),
+                ) { appPending, locPending ->
+                    val lastSync = context.getSharedPreferences("sync_prefs", Context.MODE_PRIVATE)
+                        .getLong("last_sync_${studentId}", 0L)
+                        .takeIf { it > 0L }
+                    SyncState(pendingCount = appPending + locPending, lastSyncTimestamp = lastSync)
+                }
             }
             .distinctUntilChanged()
     }
@@ -385,64 +363,6 @@ class UsageRepositoryImpl @Inject constructor(
     private fun safeSyncStatus(value: String?): SyncStatus =
         if (value == null) SyncStatus.PENDING
         else runCatching { SyncStatus.valueOf(value) }.getOrDefault(SyncStatus.PENDING)
-
-    /**
-     * Cek izin Usage Access lewat AppOps. Sebelumnya memakai "queryUsageStats
-     * kosong = izin tidak ada", yang salah: perangkat baru atau pengguna yang
-     * belum membuka aplikasi apa pun juga menghasilkan daftar kosong, sehingga
-     * koleksi ditolak padahal izin sudah diberikan.
-     */
-    private fun hasUsageStatsPermission(): Boolean {
-        val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? android.app.AppOpsManager
-            ?: return false
-        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            appOps.unsafeCheckOpNoThrow(
-                android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
-                android.os.Process.myUid(),
-                context.packageName,
-            )
-        } else {
-            @Suppress("DEPRECATION")
-            appOps.checkOpNoThrow(
-                android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
-                android.os.Process.myUid(),
-                context.packageName,
-            )
-        }
-        if (mode == android.app.AppOpsManager.MODE_ALLOWED) return true
-        // Sebagian OEM mengembalikan MODE_DEFAULT; anggap diberikan bila ada data.
-        if (mode != android.app.AppOpsManager.MODE_DEFAULT) return false
-        return runCatching {
-            usageStatsManager.queryUsageStats(
-                UsageStatsManager.INTERVAL_DAILY,
-                System.currentTimeMillis() - 86_400_000L,
-                System.currentTimeMillis(),
-            ).isNotEmpty()
-        }.getOrDefault(false)
-    }
-
-    private fun AppUsageLogEntity.toDto() = AppUsageLogDto(
-        clientId = "usage:$id",
-        logDate = logDate,
-        totalScreenTimeMinutes = totalScreenTimeMinutes,
-        socialMediaTimeMinutes = socialMediaTimeMinutes,
-        gameTimeMinutes = gameTimeMinutes,
-        otherAppTimeMinutes = otherAppTimeMinutes,
-        unlockCount = unlockCount,
-        usedDuringClass = usedDuringClass,
-        scheduleId = scheduleId
-    )
-
-    private fun LocationLogEntity.toDto() = LocationLogDto(
-        clientId = "location:$id",
-        recordedAt = recordedAt,
-        latitude = latitude ?: 0.0,
-        longitude = longitude ?: 0.0,
-        campusId = campusId,
-        isOnCampus = isOnCampus,
-        matchesSchedule = matchesSchedule,
-        scheduleId = scheduleId
-    )
 
     private fun AppUsageLogEntity.toDomain() = AppUsageLog(
         id = id,

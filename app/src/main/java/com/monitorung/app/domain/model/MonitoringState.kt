@@ -21,6 +21,7 @@ data class ClassSession(
     val endTime: String,
     val startTimestamp: Long,
     val endTimestamp: Long,
+    val campusId: String? = null,
 )
 
 data class MonitoringStatus(

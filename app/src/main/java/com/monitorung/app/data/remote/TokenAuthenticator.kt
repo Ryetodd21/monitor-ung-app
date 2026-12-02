@@ -2,9 +2,11 @@ package com.monitorung.app.data.remote
 
 import androidx.core.content.edit
 import android.content.Context
+import android.content.SharedPreferences
 import com.monitorung.app.BuildConfig
 import com.monitorung.app.data.remote.api.MonitorUNGApi
 import com.monitorung.app.data.remote.dto.RefreshTokenRequest
+import com.monitorung.app.di.NetworkModule
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -47,50 +49,22 @@ import javax.inject.Singleton
  * - Refresh 401 clears tokens; transient HTTP/network errors keep the session for retry.
  */
 @Singleton
-class TokenAuthenticator @Inject constructor(
-    @param:ApplicationContext private val context: Context,
+class TokenAuthenticator private constructor(
+    private val apiProvider: () -> MonitorUNGApi,
+    private val prefsProvider: () -> SharedPreferences,
 ) : Authenticator {
+
+    @Inject
+    constructor(@ApplicationContext context: Context) : this(
+        apiProvider = { buildRefreshApi() },
+        prefsProvider = { com.monitorung.app.util.SecurePrefs.get(context, "secure_prefs") },
+    )
 
     private val refreshMutex = Mutex()
 
-    /**
-     * Self-contained Retrofit client for the refresh-token call.
-     * Uses its own OkHttpClient with this Authenticator so retry logic
-     * works correctly. NOT shared with the main client — avoids DI cycles.
-     */
-    private val api: MonitorUNGApi by lazy {
-        val refreshClient = OkHttpClient.Builder()
-            .connectTimeout(30, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .writeTimeout(30, TimeUnit.SECONDS)
-            // Only the refresh call uses this client; the Authenticator
-            // is set so the retry interceptors in the main client chain
-            // are consistent. It will never loop since the refresh
-            // endpoint does not require auth.
-            .authenticator(this)
-            .build()
-        Retrofit.Builder()
-            .baseUrl(BuildConfig.API_BASE_URL)
-            .client(refreshClient)
-            // Parity with AppModule.provideRetrofit: use a configured Gson that
-            // reflects Kotlin null types + generic types faithfully. Without
-            // serializeNulls() + setLenient(), R8-stripped generic type params
-            // on suspend `Response<RefreshTokenResponse>` would throw
-            // `java.lang.Class cannot be cast to java.lang.reflect.ParameterizedType`
-            // on the first token refresh — the exact crash round 13 fixed on
-            // the main Retrofit, but missed this secondary one.
-            .addConverterFactory(
-                GsonConverterFactory.create(
-                    GsonBuilder().serializeNulls().setStrictness(com.google.gson.Strictness.LENIENT).create()
-                )
-            )
-            .build()
-            .create(MonitorUNGApi::class.java)
-    }
+    private val api: MonitorUNGApi by lazy { apiProvider() }
 
-    private val securePrefs by lazy {
-        com.monitorung.app.util.SecurePrefs.get(context, "secure_prefs")
-    }
+    private val securePrefs: SharedPreferences by lazy { prefsProvider() }
 
     override fun authenticate(route: Route?, response: Response): Request? {
         // Don't loop forever — if we already retried this request once, give up.
@@ -100,60 +74,61 @@ class TokenAuthenticator @Inject constructor(
         // If the failing request didn't use a Bearer token, there's nothing to refresh.
         val authHeader = response.request.header("Authorization") ?: return null
         if (!authHeader.startsWith("Bearer ")) return null
+        val sentToken = authHeader.removePrefix("Bearer ").trim()
 
         // Run the refresh synchronously — OkHttp's Authenticator contract is
         // blocking. Mutex serialises concurrent 401s across all in-flight calls.
-        val newToken = runBlocking {
-            refreshMutex.withLock {
-                // Double-check inside the lock: another caller may have already
-                // refreshed while we were waiting. If the current access token
-                // differs from the one that was sent, just use it.
-                val currentToken = securePrefs.getString(KEY_ACCESS_TOKEN, null)
-                val sentToken = authHeader.removePrefix("Bearer ").trim()
-                if (currentToken != null && currentToken != sentToken) {
-                    return@withLock currentToken
-                }
-                val refreshToken = securePrefs.getString(KEY_REFRESH_TOKEN, null)
-                    ?: return@withLock null
-                // `try/catch` (not `runCatching`) so the suspending
-                // `api.refreshToken(...)` call is allowed inside this suspending
-                // `withLock` block — `runCatching`'s lambda is non-suspending.
-                val newAccessToken: String? = try {
-                    val resp = api.refreshToken(RefreshTokenRequest(refreshToken))
-                    if (!resp.isSuccessful) {
-                        if (resp.code() == 401 || resp.code() == 403) {
-                            securePrefs.edit {
-                                remove("last_server_validation")
-                            }
-                        }
-                        if (resp.code() == 401) clearStoredTokens()
-                        return@withLock null
-                    }
-                    val body = resp.body() ?: return@withLock null
-                    // Server rotates the refresh token on every /api/auth/refresh
-                    // call (server/app/routers/auth.py:263, 280-289 — old Token row
-                    // is deleted, new one is issued). The previous handler stored
-                    // only the access token, so the next refresh call hit the
-                    // server with the now-deleted old refresh_token → 401 →
-                    // TokenAuthenticator cleared stored tokens → user had to
-                    // re-login. Round 17 fix: persist the rotated refresh token.
-                    securePrefs.edit {
-                        putString(KEY_ACCESS_TOKEN, body.accessToken)
-                        putString(KEY_REFRESH_TOKEN, body.refreshToken)
-                        putLong("last_server_validation", System.currentTimeMillis())
-                    }
-                    body.accessToken
-                } catch (e: Exception) {
-                    null
-                }
-                newAccessToken
-            }
-        } ?: return null
+        val newToken = runBlocking { refreshAfter(sentToken) }.getOrNull() ?: return null
 
         return response.request.newBuilder()
             .header("Authorization", "Bearer $newToken")
             .header(HEADER_RETRY, "1")
             .build()
+    }
+
+    /**
+     * Satu-satunya jalur refresh token (dipakai juga auto-login di
+     * AuthRepositoryImpl). Server merotasi refresh token, sehingga dua refresh
+     * paralel tanpa mutex bersama membuat salah satunya ditolak 401 dan sesi
+     * terhapus. [sentToken] = access token yang ditolak; null berarti paksa refresh.
+     */
+    suspend fun refreshAfter(sentToken: String?): Result<String> = refreshMutex.withLock {
+        // Double-check inside the lock: another caller may have already
+        // refreshed while we were waiting. If the current access token
+        // differs from the one that was sent, just use it.
+        val currentToken = securePrefs.getString(KEY_ACCESS_TOKEN, null)
+        if (sentToken != null && currentToken != null && currentToken != sentToken) {
+            return@withLock Result.success(currentToken)
+        }
+        val refreshToken = securePrefs.getString(KEY_REFRESH_TOKEN, null)
+            ?: return@withLock Result.failure(Exception("No refresh token"))
+        try {
+            val resp = api.refreshToken(RefreshTokenRequest(refreshToken))
+            if (!resp.isSuccessful) {
+                if (resp.code() == 401 || resp.code() == 403) {
+                    securePrefs.edit {
+                        remove("last_server_validation")
+                    }
+                }
+                if (resp.code() == 401) clearStoredTokens()
+                return@withLock Result.failure(retrofit2.HttpException(resp))
+            }
+            val body = resp.body()
+                ?: return@withLock Result.failure(Exception("Refresh token response body is empty"))
+            // Server rotates the refresh token on every /api/auth/refresh
+            // call (old Token row is deleted, new one is issued) — persist
+            // the rotated refresh token or the next refresh hits 401.
+            securePrefs.edit {
+                putString(KEY_ACCESS_TOKEN, body.accessToken)
+                putString(KEY_REFRESH_TOKEN, body.refreshToken)
+                putLong("last_server_validation", System.currentTimeMillis())
+            }
+            Result.success(body.accessToken)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
     }
 
     private fun clearStoredTokens() {
@@ -164,8 +139,31 @@ class TokenAuthenticator @Inject constructor(
     }
 
     companion object {
-        private const val HEADER_RETRY = "X-Token-Retry"
-        private const val KEY_ACCESS_TOKEN = "access_token"
-        private const val KEY_REFRESH_TOKEN = "refresh_token"
+        internal const val HEADER_RETRY = "X-Token-Retry"
+        internal const val KEY_ACCESS_TOKEN = "access_token"
+        internal const val KEY_REFRESH_TOKEN = "refresh_token"
+
+        internal fun forTest(api: MonitorUNGApi, prefs: SharedPreferences): TokenAuthenticator =
+            TokenAuthenticator({ api }, { prefs })
+
+        private fun buildRefreshApi(): MonitorUNGApi {
+            val refreshBuilder = OkHttpClient.Builder()
+                .connectTimeout(30, TimeUnit.SECONDS)
+                .readTimeout(30, TimeUnit.SECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
+            if (BuildConfig.CERTIFICATE_PINNING_ENABLED) {
+                refreshBuilder.certificatePinner(NetworkModule.buildCertificatePinner())
+            }
+            return Retrofit.Builder()
+                .baseUrl(BuildConfig.API_BASE_URL)
+                .client(refreshBuilder.build())
+                .addConverterFactory(
+                    GsonConverterFactory.create(
+                        GsonBuilder().serializeNulls().setStrictness(com.google.gson.Strictness.LENIENT).create()
+                    )
+                )
+                .build()
+                .create(MonitorUNGApi::class.java)
+        }
     }
 }

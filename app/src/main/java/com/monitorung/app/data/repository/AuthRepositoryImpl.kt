@@ -11,23 +11,17 @@ import com.monitorung.app.data.remote.dto.LoginRequest
 import com.monitorung.app.data.remote.dto.PasswordChangeRequest
 import com.monitorung.app.data.remote.dto.ProfileUpdateRequest
 import com.monitorung.app.data.remote.dto.RefreshTokenRequest
+import com.monitorung.app.data.remote.dto.parseApiErrorDetail
 import com.monitorung.app.domain.model.User
 import com.monitorung.app.domain.model.OfflineAccess
 import com.monitorung.app.domain.repository.AuthRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -38,9 +32,8 @@ class AuthRepositoryImpl @Inject constructor(
     @param:ApplicationContext private val context: Context,
     private val api: MonitorUNGApi,
     private val database: MonitorUNGDatabase,
+    private val tokenAuthenticator: com.monitorung.app.data.remote.TokenAuthenticator,
 ) : AuthRepository {
-
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     private object PrefsKeys {
         val IS_LOGGED_IN = booleanPreferencesKey("is_logged_in")
@@ -100,7 +93,7 @@ class AuthRepositoryImpl @Inject constructor(
                 saveUserToPrefs(user)
                 Result.success(user)
             } else {
-                Result.failure(Exception("Login failed: ${response.code()}"))
+                Result.failure(Exception(parseApiErrorDetail(response) ?: "Login gagal (${response.code()})"))
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -108,54 +101,32 @@ class AuthRepositoryImpl @Inject constructor(
     }
 
     override suspend fun refreshToken(): Result<String> {
-        return try {
-            val refreshToken = securePrefs.getString("refresh_token", null)
-                ?: return Result.failure(Exception("No refresh token"))
-            val response = api.refreshToken(RefreshTokenRequest(refreshToken))
-            if (response.isSuccessful) {
-                val body = response.body() ?: return Result.failure(Exception("Refresh token response body is empty"))
-                val newToken = body.accessToken
-                // Server rotates refresh_token on every /api/auth/refresh call
-                // (server/app/routers/auth.py:263, 280-289 — old Token row
-                // deleted, new one issued). Persist the rotated token alongside
-                // the new access token. Without this fix the next refresh
-                // attempts with the now-deleted old token → 401 → user kicked
-                // back to login. Round 17 fix.
-                securePrefs.edit {
-                    putString("access_token", newToken)
-                    putString("refresh_token", body.refreshToken)
-                    putLong("last_server_validation", System.currentTimeMillis())
-                }
-                // Server /api/auth/refresh does NOT return expires_in (raw
-                // JSONResponse dict). Fall back to server-configured lifetime
-                // (30 min as of round 10) so tokenExpiresAt stays meaningful
-                // for HomeScreen "kedaluwarsa" UX.
-                val expiresAt = System.currentTimeMillis() + (30L * 60L * 1000L)
-                context.dataStore.edit { it[PrefsKeys.TOKEN_EXPIRES_AT] = expiresAt }
-                Result.success(newToken)
-            } else {
-                if (response.code() == 401) {
-                    securePrefs.edit {
-                        remove("access_token")
-                        remove("refresh_token")
-                    }
-                }
-                if (response.code() == 401 || response.code() == 403) {
-                    securePrefs.edit {
-                        remove("last_server_validation")
-                    }
-                }
-                Result.failure(retrofit2.HttpException(response))
-            }
-        } catch (e: Exception) {
-            Result.failure(e)
+        // Mutex yang sama dengan TokenAuthenticator: refresh token dirotasi server,
+        // dua refresh paralel akan saling mencabut sesi.
+        val result = tokenAuthenticator.refreshAfter(sentToken = null)
+        if (result.isSuccess) {
+            // Server /api/auth/refresh does NOT return expires_in. Fall back to
+            // the server-configured lifetime (30 min) so tokenExpiresAt stays
+            // meaningful for HomeScreen "kedaluwarsa" UX.
+            val expiresAt = System.currentTimeMillis() + (30L * 60L * 1000L)
+            context.dataStore.edit { it[PrefsKeys.TOKEN_EXPIRES_AT] = expiresAt }
         }
+        return result
     }
 
     override suspend fun logout() {
+        // Cabut sesi di server secara best-effort sebelum menghapus token lokal agar refresh token
+        // 7 hari tidak tetap sah untuk /auth/refresh maupun HMAC MQTT (timeout 3 detik agar offline tetap cepat).
+        val access = getAccessToken()?.takeIf { it.isNotBlank() }
+        val refresh = getRefreshToken()?.takeIf { it.isNotBlank() }
+        if (access != null || refresh != null) {
+            runCatching {
+                withTimeoutOrNull(3_000L) {
+                    api.logout(access?.let { "Bearer $it" }, RefreshTokenRequest(refresh.orEmpty()))
+                }
+            }
+        }
         // Keep encrypted, account-scoped logs so pending data survives logout.
-        _currentUserFlow.value = null
-        _isLoggedInFlow.value = false
         securePrefs.edit {
             clear()
         }
@@ -193,103 +164,34 @@ class AuthRepositoryImpl @Inject constructor(
         return Result.failure(refreshResult.exceptionOrNull() ?: Exception("Sesi habis, silakan login ulang"))
     }
 
-    /**
-     * Returns Flow<Boolean> that emits true if user is logged in.
-     * Uses MutableStateFlow — NEVER blocks main thread.
-     * Emits false immediately, then updates with DataStore state in background.
-     */
-    private val _isLoggedInFlow = MutableStateFlow(false)
-    private var _isLoggedInInitialized = false
+    // Langsung memetakan Flow DataStore (seperti isBiometricEnabled) agar re-login sesudah logout
+    // di proses yang sama selalu menerima pembaruan tanpa kolektor yang mati.
+    override fun isLoggedIn(): Flow<Boolean> = context.dataStore.data
+        .map { prefs -> prefs[PrefsKeys.IS_LOGGED_IN] == true }
+        .catch { emit(false) }
+        .distinctUntilChanged()
 
-    override fun isLoggedIn(): Flow<Boolean> {
-        if (!_isLoggedInInitialized) {
-            _isLoggedInInitialized = true
-            // Kick off background read, don't block
-            scope.launch {
-                try {
-                    val prefs = context.dataStore.data.first()
-                    _isLoggedInFlow.value = try {
-                        prefs[PrefsKeys.IS_LOGGED_IN] == true
-                    } catch (e: Exception) { false }
-                } catch (e: Exception) {
-                    // DataStore error — keep false (login screen)
-                }
-                // Then keep listening for changes
-                try {
-                    context.dataStore.data.collect { prefs ->
-                        _isLoggedInFlow.value = try {
-                            prefs[PrefsKeys.IS_LOGGED_IN] == true
-                        } catch (e: Exception) { false }
-                    }
-                } catch (e: Exception) {
-                    // Collection ended
-                }
-            }
+    override fun getCurrentUser(): Flow<User?> = context.dataStore.data
+        .map { prefs ->
+            val studentId = prefs[PrefsKeys.STUDENT_ID] ?: return@map null
+            User(
+                studentId = studentId,
+                name = prefs[PrefsKeys.NAME] ?: "",
+                email = prefs[PrefsKeys.EMAIL] ?: "",
+                accessToken = securePrefs.getString("access_token", "") ?: "",
+                refreshToken = securePrefs.getString("refresh_token", "") ?: "",
+                tokenExpiresAt = prefs[PrefsKeys.TOKEN_EXPIRES_AT] ?: 0,
+                phone = prefs[PrefsKeys.PHONE] ?: "",
+                avatarUrl = prefs[PrefsKeys.AVATAR_URL] ?: "",
+                bio = prefs[PrefsKeys.BIO] ?: "",
+                role = prefs[PrefsKeys.ROLE] ?: "mahasiswa",
+            )
         }
-        return _isLoggedInFlow.asStateFlow()
-    }
+        .catch { emit(null) }
+        .distinctUntilChanged()
 
-    private val _currentUserFlow = MutableStateFlow<User?>(null)
-    private var _currentUserInitialized = false
-
-    override fun getCurrentUser(): Flow<User?> {
-        if (!_currentUserInitialized) {
-            _currentUserInitialized = true
-            scope.launch {
-                try {
-                    val prefs = context.dataStore.data.first()
-                    _currentUserFlow.value = try {
-                        val studentId = prefs[PrefsKeys.STUDENT_ID] ?: return@launch
-                        User(
-                            studentId = studentId,
-                            name = prefs[PrefsKeys.NAME] ?: "",
-                            email = prefs[PrefsKeys.EMAIL] ?: "",
-                            accessToken = securePrefs.getString("access_token", "") ?: "",
-                            refreshToken = securePrefs.getString("refresh_token", "") ?: "",
-                            tokenExpiresAt = prefs[PrefsKeys.TOKEN_EXPIRES_AT] ?: 0,
-                            phone = prefs[PrefsKeys.PHONE] ?: "",
-                            avatarUrl = prefs[PrefsKeys.AVATAR_URL] ?: "",
-                            bio = prefs[PrefsKeys.BIO] ?: "",
-                            role = prefs[PrefsKeys.ROLE] ?: "mahasiswa",
-                        )
-                    } catch (e: Exception) { null }
-                } catch (e: Exception) {
-                    // DataStore error
-                }
-                try {
-                    context.dataStore.data.collect { prefs ->
-                        _currentUserFlow.value = try {
-                            val studentId = prefs[PrefsKeys.STUDENT_ID]
-                            // Logout clears STUDENT_ID → emit null so collectors
-                            // (UsageRepository.flatMapLatest, SmartMonitoringManager)
-                            // immediately stop filtering by the previous user.
-                            // The previous `?: return@collect` swallowed this
-                            // transition and left subscribers reading a ghost row.
-                            if (studentId == null) {
-                                null
-                            } else {
-                                User(
-                                    studentId = studentId,
-                                    name = prefs[PrefsKeys.NAME] ?: "",
-                                    email = prefs[PrefsKeys.EMAIL] ?: "",
-                                    accessToken = securePrefs.getString("access_token", "") ?: "",
-                                    refreshToken = securePrefs.getString("refresh_token", "") ?: "",
-                                    tokenExpiresAt = prefs[PrefsKeys.TOKEN_EXPIRES_AT] ?: 0,
-                                    phone = prefs[PrefsKeys.PHONE] ?: "",
-                                    avatarUrl = prefs[PrefsKeys.AVATAR_URL] ?: "",
-                                    bio = prefs[PrefsKeys.BIO] ?: "",
-                                    role = prefs[PrefsKeys.ROLE] ?: "mahasiswa",
-                                )
-                            }
-                        } catch (e: Exception) { null }
-                    }
-                } catch (e: Exception) {
-                    // Collection ended
-                }
-            }
-        }
-        return _currentUserFlow.asStateFlow()
-    }
+    override suspend fun awaitStudentId(): String? =
+        context.dataStore.data.first()[PrefsKeys.STUDENT_ID]
 
     override fun getAccessToken(): String? = securePrefs.getString("access_token", null)
     override fun getRefreshToken(): String? = securePrefs.getString("refresh_token", null)
@@ -319,7 +221,7 @@ class AuthRepositoryImpl @Inject constructor(
                     email = dto.email,
                     accessToken = token,
                     refreshToken = securePrefs.getString("refresh_token", "") ?: "",
-                    tokenExpiresAt = getCurrentUser().first()?.tokenExpiresAt ?: 0,
+                    tokenExpiresAt = context.dataStore.data.first()[PrefsKeys.TOKEN_EXPIRES_AT] ?: 0L,
                     phone = dto.phone,
                     avatarUrl = dto.avatarUrl,
                     bio = dto.bio,
@@ -368,7 +270,7 @@ class AuthRepositoryImpl @Inject constructor(
                     email = dto.email,
                     accessToken = token,
                     refreshToken = securePrefs.getString("refresh_token", "") ?: "",
-                    tokenExpiresAt = getCurrentUser().first()?.tokenExpiresAt ?: 0,
+                    tokenExpiresAt = context.dataStore.data.first()[PrefsKeys.TOKEN_EXPIRES_AT] ?: 0L,
                     phone = dto.phone,
                     avatarUrl = dto.avatarUrl,
                     bio = dto.bio,
@@ -377,7 +279,7 @@ class AuthRepositoryImpl @Inject constructor(
                 saveUserToPrefs(user)
                 Result.success(user)
             } else {
-                Result.failure(Exception("Failed to update profile: ${response.code()}"))
+                Result.failure(Exception(parseApiErrorDetail(response) ?: "Gagal memperbarui profil (${response.code()})"))
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -390,9 +292,28 @@ class AuthRepositoryImpl @Inject constructor(
             val request = PasswordChangeRequest(currentPassword, newPassword)
             val response = api.changeMyPassword("Bearer $token", request)
             if (response.isSuccessful) {
+                val body = response.body().orEmpty()
+                val newAccess = body["access_token"]?.takeIf { it.isNotBlank() }
+                val newRefresh = body["refresh_token"]?.takeIf { it.isNotBlank() }
+                if (newAccess != null && newRefresh != null) {
+                    val now = System.currentTimeMillis()
+                    securePrefs.edit {
+                        putString("access_token", newAccess)
+                        putString("refresh_token", newRefresh)
+                        putLong("last_server_validation", now)
+                    }
+                    context.dataStore.edit {
+                        it[PrefsKeys.TOKEN_EXPIRES_AT] = now + (30L * 60L * 1000L)
+                    }
+                } else {
+                    // Kompatibilitas mundur dengan server lama yang mencabut token tanpa menerbitkan pasangan baru.
+                    securePrefs.getString("saved_nim", null)?.takeIf { it.isNotBlank() }?.let { nim ->
+                        login(nim, newPassword)
+                    }
+                }
                 Result.success(Unit)
             } else {
-                Result.failure(Exception("Gagal mengubah password: ${response.code()}"))
+                Result.failure(Exception(parseApiErrorDetail(response) ?: "Gagal mengubah password (${response.code()})"))
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -424,22 +345,6 @@ class AuthRepositoryImpl @Inject constructor(
 
     override fun isBiometricEnabled(): Flow<Boolean> = context.dataStore.data
         .map { prefs -> prefs[PrefsKeys.BIOMETRIC_ENABLED] == true }
-
-    override fun close() {
-        // Wave 3 fix #15: don't cancel the scope outright — the DataStore
-        // collectors launched in isLoggedIn()/getCurrentUser() live on it too.
-        // Cancelling the scope orphans the StateFlows; on re-login the same
-        // dead flow is returned and downstream repos (UsageRepository,
-        // ScheduleRepository) see stale empty data until force-kill.
-        // cancelChildren() kills the active collectors only; the scope stays
-        // alive for the next login's fresh ones. Reset init flags + clear
-        // flows so isLoggedIn()/getCurrentUser() re-launches on next call.
-        scope.coroutineContext.cancelChildren()
-        _isLoggedInInitialized = false
-        _currentUserInitialized = false
-        _isLoggedInFlow.value = false
-        _currentUserFlow.value = null
-    }
 }
 
 // ─── Device fingerprint helpers ────────────────────────────────────────────

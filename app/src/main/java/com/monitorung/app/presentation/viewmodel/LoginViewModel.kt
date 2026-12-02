@@ -1,18 +1,22 @@
 package com.monitorung.app.presentation.viewmodel
 
+import android.content.Context
+import android.content.Intent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.monitorung.app.data.snapshot.UsageSnapshotStore
+import com.monitorung.app.data.push.MqttPushClient
 import com.monitorung.app.domain.model.User
 import com.monitorung.app.domain.model.OfflineAccess
 import com.monitorung.app.domain.repository.AuthRepository
 import com.monitorung.app.domain.repository.CampusConfigRepository
 import com.monitorung.app.domain.repository.ScheduleRepository
-import com.monitorung.app.service.BatteryBasedSotManager
+import com.monitorung.app.presentation.ui.screens.auth.BiometricHelper
 import com.monitorung.app.service.DataSyncManager
 import com.monitorung.app.service.NotificationScheduler
 import com.monitorung.app.service.SmartMonitoringManager
+import com.monitorung.app.service.SmartMonitoringService
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
@@ -44,14 +48,14 @@ enum class AppAccessState {
 
 @HiltViewModel
 class LoginViewModel @Inject constructor(
+    @param:ApplicationContext private val appContext: Context,
     private val authRepository: AuthRepository,
     private val notificationScheduler: NotificationScheduler,
     private val campusConfigRepository: CampusConfigRepository,
     private val scheduleRepository: ScheduleRepository,
     private val dataSyncManager: DataSyncManager,
     private val smartMonitoringManager: SmartMonitoringManager,
-    private val batteryBasedSotManager: BatteryBasedSotManager,
-    private val usageSnapshotStore: UsageSnapshotStore,
+    private val mqttPushClient: MqttPushClient,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(LoginUiState())
@@ -250,8 +254,10 @@ class LoginViewModel @Inject constructor(
     }
 
     fun onBiometricSetupAccept() {
-        viewModelScope.launch {
-            authRepository.setBiometricEnabled(true)
+        if (BiometricHelper.canAuthenticate(appContext)) {
+            viewModelScope.launch {
+                authRepository.setBiometricEnabled(true)
+            }
         }
         _uiState.update { it.copy(showBiometricSetupDialog = false) }
     }
@@ -275,10 +281,11 @@ class LoginViewModel @Inject constructor(
     fun dismissBiometricGate() {
         // User wants to use a different account — go to login but keep credentials
         // so they don't have to type NIM+password again. Actual logout clears credentials.
+        offlineExpiryJob?.cancel()
         val savedNim = authRepository.getSavedCredentials()?.first ?: ""
         _biometricPassed.value = false
         _appAccessState.value = AppAccessState.NEEDS_LOGIN
-        _uiState.update { it.copy(nim = savedNim) }
+        _uiState.update { it.copy(nim = savedNim, isLoggedIn = false) }
     }
 
     private suspend fun setupBackgroundTasks(useCache: Boolean = false) {
@@ -307,9 +314,9 @@ class LoginViewModel @Inject constructor(
             ?: (1..7).flatMap { scheduleRepository.getSchedulesByDay(it).first() }
         notificationScheduler.scheduleClassNotifications(schedules)
 
-        // Background SOT collection every 4 hours (outside class hours) — kept
-        // last so the per-class reminder scheduling above runs first.
-        notificationScheduler.scheduleBackgroundSotCollection()
+        // Background SOT worker dulu dijadwalkan tiap 4 jam padahal tidak melakukan
+        // apa pun (usage hanya dikirim saat kelas). Batalkan sisa jadwal lama.
+        notificationScheduler.cancelBackgroundSotCollection()
     }
 
     /**
@@ -342,15 +349,10 @@ class LoginViewModel @Inject constructor(
             // session to keep alive after logout, so it would keep waking the
             // service unnecessarily until the next login or worker's next run.
             notificationScheduler.cancelMonitoringKeepAlive()
+            mqttPushClient.stop()
+            appContext.stopService(Intent(appContext, SmartMonitoringService::class.java))
             smartMonitoringManager.logout()
-            batteryBasedSotManager.logout()
-            // Reset the shared UsageStats snapshot so a fresh login starts
-            // from today's cumulative total, not whatever the previous user
-            // left behind. Done LAST (after managers cancel their coroutines)
-            // so no in-flight collectSotData() reads stale state.
-            usageSnapshotStore.reset()
             authRepository.logout()
-            authRepository.close()
             _biometricPassed.value = false
             _appAccessState.value = AppAccessState.NEEDS_LOGIN
             _uiState.update { LoginUiState() }

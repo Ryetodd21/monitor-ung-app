@@ -115,7 +115,9 @@ data class User(
 )
 
 enum class SyncStatus {
-    PENDING, SYNCED, FAILED
+    PENDING, SYNCED, FAILED,
+    /** Hanya ringkasan lokal (tanpa jadwal kelas); memang tidak dikirim ke server. */
+    LOCAL
 }
 
 data class SyncState(

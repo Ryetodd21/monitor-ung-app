@@ -52,6 +52,7 @@
     <!-- History -->
     <string name="history_synced">Synced</string>
     <string name="history_pending">Pending</string>
+    <string name="history_local_only">Local only</string>
     <string name="history_30_title">30-day history</string>
     <string name="history_30_subtitle">Data is auto-deleted after upload to the server</string>
     <string name="history_about_title">About this data</string>
@@ -173,6 +174,7 @@
     <string name="settings_mqtt_connection">MQTT connection</string>
     <string name="settings_mqtt_subtitle">Real-time connection status</string>
     <string name="settings_mqtt_idle">Connected · no events yet</string>
+    <string name="settings_mqtt_disconnected">Disconnected</string>
     <string name="settings_mqtt_log_received">Live · log received</string>
     <string name="settings_mqtt_training_completed">Live · training done</string>
     <string name="settings_usage_access">Usage access</string>

@@ -4,24 +4,28 @@ import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
+import com.google.gson.Gson
+import com.monitorung.app.BuildConfig
 import com.monitorung.app.data.local.dao.ScheduleDao
 import com.monitorung.app.data.local.entity.ScheduleEntity
 import com.monitorung.app.data.remote.api.MonitorUNGApi
+import com.monitorung.app.data.remote.dto.CampusGeofenceDto
 import com.monitorung.app.data.remote.dto.ScheduleDto
+import com.monitorung.app.data.remote.dto.parseApiErrorDetail
 import com.monitorung.app.domain.model.Schedule
 import com.monitorung.app.domain.repository.AuthRepository
+import com.monitorung.app.domain.repository.CampusGeofence
 import com.monitorung.app.domain.repository.LecturerItem
 import com.monitorung.app.domain.repository.ScheduleRepository
 import com.monitorung.app.domain.repository.SubjectItem
+import com.monitorung.app.util.parseScheduleTime
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
 import java.time.LocalTime
 import java.util.*
@@ -56,10 +60,7 @@ class ScheduleRepositoryImpl @Inject constructor(
     private val authRepository: AuthRepository
 ) : ScheduleRepository {
 
-    // getCurrentUser() hydrates from DataStore in the background, so a plain
-    // first() on a cold start returns null and the fetch silently fails.
-    private suspend fun getStudentId(): String? =
-        withTimeoutOrNull(5_000) { authRepository.getCurrentUser().filterNotNull().first() }?.studentId
+    private suspend fun getStudentId(): String? = authRepository.awaitStudentId()
 
     override suspend fun fetchSchedules(): Result<List<Schedule>> {
         return try {
@@ -77,9 +78,9 @@ class ScheduleRepositoryImpl @Inject constructor(
                 // between the two calls can no longer leave the user with zero
                 // schedules.
                 scheduleDao.replaceAllForStudent(studentId, entities)
-                Result.success(dtos.map { it.toDomain() })
+                Result.success(entities.map { it.toDomain() })
             } else {
-                Result.failure(Exception("Failed to fetch schedules: ${response.code()}"))
+                Result.failure(Exception(parseApiErrorDetail(response) ?: "Gagal memuat jadwal (${response.code()})"))
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -133,7 +134,7 @@ class ScheduleRepositoryImpl @Inject constructor(
                 scheduleDao.deleteById(scheduleId)
                 Result.success(Unit)
             } else {
-                Result.failure(Exception("Failed to delete schedule: ${response.code()}"))
+                Result.failure(Exception(parseApiErrorDetail(response) ?: "Gagal menghapus jadwal (${response.code()})"))
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -149,35 +150,17 @@ class ScheduleRepositoryImpl @Inject constructor(
             .first()
 
         val match = schedules.firstOrNull { schedule ->
-            val start = parseTime(schedule.startTime) ?: return@firstOrNull false
-            val end = parseTime(schedule.endTime) ?: return@firstOrNull false
+            val start = parseScheduleTime(schedule.startTime) ?: return@firstOrNull false
+            val end = parseScheduleTime(schedule.endTime) ?: return@firstOrNull false
             schedule.isActive && !currentTime.isBefore(start) && currentTime.isBefore(end)
         } ?: return null
         return match.toDomain()
     }
 
-    override suspend fun isCurrentlyInClass(): Boolean = getCurrentClass() != null
-
-    private fun parseTime(value: String): LocalTime? = runCatching {
-        LocalTime.parse(value.replace('.', ':').let { if (it.count { c -> c == ':' } == 1) "$it:00" else it })
-    }.getOrNull()
-
-    private fun ScheduleDto.toDomain() = Schedule(
-        id = id,
-        studentId = studentId,
-        dayOfWeek = dayOfWeek,
-        startTime = startTime,
-        endTime = endTime,
-        campusId = campusId,
-        room = room,
-        subjectNameRaw = subjectNameRaw,
-        lecturerNameRaw = lecturerNameRaw,
-        subjectId = subjectId,
-        lecturerId = lecturerId,
-        isActive = isActive,
-        subjectName = subjectName,
-        lecturerName = lecturerName
-    )
+    override suspend fun getActiveScheduleById(scheduleId: String): Schedule? {
+        val studentId = getStudentId() ?: return null
+        return scheduleDao.getById(studentId, scheduleId)?.takeIf { it.isActive }?.toDomain()
+    }
 
     private fun ScheduleEntity.toDomain() = Schedule(
         id = id,
@@ -211,21 +194,24 @@ class CampusConfigRepositoryImpl @Inject constructor(
         val MQTT_BROKER_URL = stringPreferencesKey("mqtt_broker_url")
         val MQTT_BROKER_URL_FALLBACK = stringPreferencesKey("mqtt_broker_url_fallback")
         val CAMPUS_ID = stringPreferencesKey("campus_id")
+        val CAMPUSES_JSON = stringPreferencesKey("campuses_json")
     }
 
     private val dataStore = context.configDataStore
+    private val gson = Gson()
 
     // Defaults — UNG Kampus Utama. Used as fallback when DataStore is empty
     // (first launch, before `fetchConfig()` has completed at least once).
     @Volatile private var cachedCampusLat: Double = -0.5436
     @Volatile private var cachedCampusLon: Double = 123.0618
     @Volatile private var cachedGeofenceRadius: Int = 500
-    @Volatile private var cachedMqttBrokerUrl: String = "tcp://10.0.2.2:1883"
+    @Volatile private var cachedMqttBrokerUrl: String = if (BuildConfig.DEBUG) "tcp://10.0.2.2:1883" else ""
     // Round 27: VPS mosquitto as auto-fallback. Empty = no fallback (older
     // servers, or admin chose to disable). MqttPushClient retries primary
     // first, on N consecutive failures switches to fallback.
     @Volatile private var cachedMqttBrokerFallbackUrl: String = ""
     @Volatile private var cachedCampusId: String? = null
+    @Volatile private var cachedCampuses: Map<String, CampusGeofence> = emptyMap()
 
     // Background hydration of the in-memory cache from DataStore. Uses a
     // SupervisorJob scope so a launch failure cannot tear down the repository.
@@ -246,6 +232,12 @@ class CampusConfigRepositoryImpl @Inject constructor(
                 prefs[ConfigKeys.MQTT_BROKER_URL]?.let { cachedMqttBrokerUrl = it }
                 prefs[ConfigKeys.MQTT_BROKER_URL_FALLBACK]?.let { cachedMqttBrokerFallbackUrl = it }
                 prefs[ConfigKeys.CAMPUS_ID]?.let { cachedCampusId = it }
+                prefs[ConfigKeys.CAMPUSES_JSON]?.let { raw ->
+                    val parsed = runCatching {
+                        gson.fromJson(raw, Array<CampusGeofenceDto>::class.java)?.toList()
+                    }.getOrNull()
+                    if (parsed != null) cachedCampuses = parsed.toGeofenceMap()
+                }
             } catch (_: Exception) {
                 // DataStore read failure → keep hardcoded defaults. fetchConfig()
                 // will overwrite when the network round-trip lands.
@@ -259,6 +251,7 @@ class CampusConfigRepositoryImpl @Inject constructor(
             val response = api.getCampusConfig("Bearer $token")
             if (response.isSuccessful) {
                 val body = response.body() ?: return Result.failure(Exception("Campus config response body is empty"))
+                val campusesList = body.campuses
                 dataStore.edit { prefs ->
                     prefs[ConfigKeys.CAMPUS_LAT] = body.campusLat
                     prefs[ConfigKeys.CAMPUS_LON] = body.campusLon
@@ -267,6 +260,15 @@ class CampusConfigRepositoryImpl @Inject constructor(
                     prefs[ConfigKeys.MQTT_BROKER_URL_FALLBACK] = body.mqttBrokerUrlFallback
                     if (body.campusId != null) {
                         prefs[ConfigKeys.CAMPUS_ID] = body.campusId
+                    } else {
+                        prefs.remove(ConfigKeys.CAMPUS_ID)
+                    }
+                    if (campusesList != null) {
+                        if (campusesList.isEmpty()) {
+                            prefs.remove(ConfigKeys.CAMPUSES_JSON)
+                        } else {
+                            prefs[ConfigKeys.CAMPUSES_JSON] = gson.toJson(campusesList)
+                        }
                     }
                 }
                 // Update in-memory cache so subsequent sync reads return the
@@ -278,9 +280,12 @@ class CampusConfigRepositoryImpl @Inject constructor(
                 cachedMqttBrokerUrl = body.mqttBrokerUrl
                 cachedMqttBrokerFallbackUrl = body.mqttBrokerUrlFallback
                 cachedCampusId = body.campusId
+                if (campusesList != null) {
+                    cachedCampuses = campusesList.toGeofenceMap()
+                }
                 Result.success(Unit)
             } else {
-                Result.failure(Exception("Failed to fetch config: ${response.code()}"))
+                Result.failure(Exception(parseApiErrorDetail(response) ?: "Failed to fetch config: ${response.code()}"))
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -298,4 +303,14 @@ class CampusConfigRepositoryImpl @Inject constructor(
      */
     override fun getMqttBrokerUrlFallback(): String = cachedMqttBrokerFallbackUrl
     override fun getCampusId(): String? = cachedCampusId
+
+    override fun getCampusGeofence(campusId: String?): CampusGeofence {
+        if (!campusId.isNullOrBlank()) {
+            cachedCampuses[campusId]?.let { return it }
+        }
+        return CampusGeofence(cachedCampusId, cachedCampusLat, cachedCampusLon, cachedGeofenceRadius)
+    }
+
+    private fun List<CampusGeofenceDto>.toGeofenceMap(): Map<String, CampusGeofence> =
+        associate { it.id to CampusGeofence(it.id, it.latitude, it.longitude, it.radiusMeters) }
 }

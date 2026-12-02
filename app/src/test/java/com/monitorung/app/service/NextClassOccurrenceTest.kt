@@ -23,14 +23,27 @@ class NextClassOccurrenceTest {
             startTime = "08:00", endTime = "10:00", startTimestamp = 1, endTimestamp = 2,
         )
         val start = LocalDateTime.of(2026, 11, 4, 8, 0)
-        val next = NotificationScheduler.occurrenceSession(first, start)
+        val next = NotificationScheduler.occurrenceSession(first, start)!!
         val second = NotificationScheduler.occurrenceSession(
             first.copy(scheduleId = "two", startTime = "10:00", endTime = "12:00"), start.plusHours(2),
-        )
+        )!!
         assertEquals(start.atZone(java.time.ZoneId.of("Asia/Makassar")).toInstant().toEpochMilli(), next.startTimestamp)
         assertEquals(2 * 3_600_000L, next.endTimestamp - next.startTimestamp)
         assertEquals(next.endTimestamp, second.startTimestamp)
         assertEquals("two", second.scheduleId)
+    }
+
+    @Test
+    fun `lenient schedule time parser handles single-digit and dot formats`() {
+        assertEquals(LocalTime.of(8, 0), com.monitorung.app.util.parseScheduleTime("8:00"))
+        assertEquals(LocalTime.of(8, 0), com.monitorung.app.util.parseScheduleTime("08.00"))
+        assertEquals(LocalTime.of(14, 30), com.monitorung.app.util.parseScheduleTime("14:30:00"))
+        assertEquals(null, com.monitorung.app.util.parseScheduleTime("invalid"))
+        val badSession = com.monitorung.app.domain.model.ClassSession(
+            scheduleId = "bad", courseName = "Bad", room = "A", dayOfWeek = 1,
+            startTime = "08:00", endTime = "bad", startTimestamp = 1, endTimestamp = 2,
+        )
+        assertEquals(null, NotificationScheduler.occurrenceSession(badSession, LocalDateTime.of(2026, 11, 4, 8, 0)))
     }
 
     @Test

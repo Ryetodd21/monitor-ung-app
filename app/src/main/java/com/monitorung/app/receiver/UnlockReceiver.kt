@@ -17,9 +17,8 @@ import com.monitorung.app.data.lock.UnlockTracker
 class UnlockReceiver(private val unlockTracker: UnlockTracker) : BroadcastReceiver() {
 
     override fun onReceive(context: Context?, intent: Intent?) {
-        when (intent?.action) {
-            Intent.ACTION_USER_PRESENT,
-            Intent.ACTION_SCREEN_ON -> unlockTracker.recordUnlock()
-        }
+        // Hanya USER_PRESENT (keyguard benar-benar dibuka). SCREEN_ON juga terkirim
+        // untuk setiap layar menyala, sehingga satu unlock dulu terhitung dua kali.
+        if (intent?.action == Intent.ACTION_USER_PRESENT) unlockTracker.recordUnlock()
     }
 }

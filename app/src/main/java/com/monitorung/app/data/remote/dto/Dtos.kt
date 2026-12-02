@@ -1,6 +1,9 @@
 package com.monitorung.app.data.remote.dto
 
+import com.google.gson.JsonParser
 import com.google.gson.annotations.SerializedName
+import com.monitorung.app.data.local.entity.AppUsageLogEntity
+import retrofit2.Response
 
 // Auth DTOs
 // Login identifier — server accepts `nim` field and falls back to email lookup
@@ -44,13 +47,6 @@ data class ProfileUpdateRequest(
     val phone: String?,
     @SerializedName("avatar_url") val avatarUrl: String?,
     val bio: String?
-)
-
-// Round 27 — FCM device-token registration. Server expects
-// `{"token": "..."}`; pass an empty string to clear the stored token
-// on sign-out so a returned device doesn't keep receiving push.
-data class FcmTokenRequest(
-    val token: String,
 )
 
 data class PasswordChangeRequest(
@@ -196,6 +192,21 @@ data class AppUsageLogDto(
     @SerializedName("schedule_id") val scheduleId: String? = null
 )
 
+fun AppUsageLogEntity.toSyncDto(): AppUsageLogDto {
+    val total = totalScreenTimeMinutes.coerceIn(0, 1440)
+    return AppUsageLogDto(
+        clientId = "usage:$id",
+        logDate = logDate,
+        totalScreenTimeMinutes = total,
+        socialMediaTimeMinutes = socialMediaTimeMinutes.coerceIn(0, total),
+        gameTimeMinutes = gameTimeMinutes.coerceIn(0, total),
+        otherAppTimeMinutes = otherAppTimeMinutes.coerceIn(0, total),
+        unlockCount = unlockCount.coerceIn(0, 200),
+        usedDuringClass = usedDuringClass,
+        scheduleId = scheduleId,
+    )
+}
+
 data class LocationLogDto(
     @SerializedName("client_id") val clientId: String? = null,
     @SerializedName("recorded_at") val recordedAt: String,
@@ -221,6 +232,14 @@ data class BatchLogResponse(
 )
 
 // Campus config DTO
+data class CampusGeofenceDto(
+    val id: String,
+    val name: String = "",
+    val latitude: Double,
+    val longitude: Double,
+    @SerializedName("radius_meters") val radiusMeters: Int,
+)
+
 data class CampusConfigDto(
     @SerializedName("campus_id") val campusId: String? = null,
     @SerializedName("campus_lat") val campusLat: Double,
@@ -232,42 +251,31 @@ data class CampusConfigDto(
     // field). MqttPushClient tries primary first, on consecutive failures
     // switches to fallback, retries indefinitely.
     @SerializedName("mqtt_broker_url_fallback") val mqttBrokerUrlFallback: String = "",
+    val campuses: List<CampusGeofenceDto>? = null,
 )
 
-// Log History DTOs — match server/app/schemas/log.py:LogHistoryResponse
-sealed interface LogHistoryItem {
-    data class AppUsage(
-        @SerializedName("type") val type: String = "app_usage",
-        @SerializedName("log_date") val logDate: String,
-        @SerializedName("total_screen_time_minutes") val totalScreenTimeMinutes: Int,
-        @SerializedName("social_media_time_minutes") val socialMediaTimeMinutes: Int,
-        @SerializedName("game_time_minutes") val gameTimeMinutes: Int,
-        @SerializedName("other_app_time_minutes") val otherAppTimeMinutes: Int,
-        @SerializedName("unlock_count") val unlockCount: Int,
-        @SerializedName("used_during_class") val usedDuringClass: Boolean,
-        @SerializedName("schedule_id") val scheduleId: String? = null,
-        @SerializedName("campus_id") val campusId: String? = null,
-        @SerializedName("geofence_status") val geofenceStatus: String? = null,
-        @SerializedName("is_synced") val isSynced: Boolean,
-    ) : LogHistoryItem
-
-    data class Location(
-        @SerializedName("type") val type: String = "location",
-        @SerializedName("recorded_at") val recordedAt: String,
-        @SerializedName("latitude") val latitude: Double,
-        @SerializedName("longitude") val longitude: Double,
-        @SerializedName("campus_id") val campusId: String? = null,
-        @SerializedName("is_on_campus") val isOnCampus: Boolean,
-        @SerializedName("matches_schedule") val matchesSchedule: Boolean,
-        @SerializedName("schedule_id") val scheduleId: String? = null,
-        @SerializedName("is_synced") val isSynced: Boolean,
-    ) : LogHistoryItem
+/** Ekstrak pesan `detail` (string atau array validasi FastAPI/server-rs) dari error body HTTP. */
+internal fun parseApiErrorDetail(response: Response<*>): String? {
+    val raw = runCatching { response.errorBody()?.string() }.getOrNull() ?: return null
+    val detail = runCatching { JsonParser.parseString(raw).asJsonObject.get("detail") }.getOrNull()
+        ?: return null
+    val messages = when {
+        detail.isJsonNull -> emptyList()
+        detail.isJsonArray -> detail.asJsonArray.mapNotNull { element ->
+            val obj = runCatching { element.asJsonObject }.getOrNull() ?: return@mapNotNull null
+            val field = obj.get("loc")?.takeIf { it.isJsonArray }
+                ?.asJsonArray?.mapNotNull { it.asString }
+                ?.lastOrNull { it != "body" }
+            val msg = obj.get("msg")?.takeIf { it.isJsonPrimitive }?.asString
+            when {
+                field != null && msg != null -> "$field: $msg"
+                msg != null -> msg
+                else -> null
+            }
+        }
+        detail.isJsonPrimitive -> listOf(detail.asString).filter { it.isNotBlank() }
+        else -> emptyList()
+    }
+    return messages.takeIf { it.isNotEmpty() }?.joinToString("; ")
 }
-
-data class LogHistoryResponse(
-    val items: List<LogHistoryItem>,
-    val total: Int,
-    @SerializedName("limit") val limit: Int,
-    @SerializedName("offset") val offset: Int,
-)
 
