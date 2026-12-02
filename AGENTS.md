@@ -8,7 +8,7 @@ Aplikasi mahasiswa: login, izin, jadwal, monitoring penggunaan ponsel saat kulia
 
 | Bagian | Konfigurasi |
 | --- | --- |
-| Identitas | `com.monitorung.app`; `versionCode=36`, `versionName="0.32.3"` di `app/build.gradle.kts`. Build prod 0.32.3 (2026-11-23) memuat perbaikan waktu lokasi UTC, retry MQTT, dan pin sertifikat intermediate YE1+YE2; belum dipublikasikan/diuji perangkat. |
+| Identitas | `com.monitorung.app`; `versionCode=38`, `versionName="0.32.5"` di `app/build.gradle.kts`. Build prod 0.32.5 (2026-12-02) memuat paritas backend Rust (logout body `refresh_token`, rotasi token ganti password, multi-kampus geofence, jitter auto-sync), migrasi Room v6, perbaikan re-login DataStore & `witaDateFlow` Doze, hapus FCM/kode mati, dan pin sertifikat YE1+YE2. |
 | Toolchain | Kotlin/Compose compiler 2.4.21, AGP 9.5.1, KSP 2.3.13, Gradle 9.9.1, JVM 17. |
 | Android | minSdk 26, targetSdk/compileSdk 37. ABI arm64-v8a, armeabi-v7a, x86_64; split + universal APK. |
 | UI | Compose BOM 2026.09.00, Material 3, Navigation Compose, window size classes, biometric. |
@@ -189,6 +189,8 @@ Test yang relevan:
 Perubahan izin/background/GPS/baterai butuh perangkat nyata; unit test tidak membuktikan perilaku OEM, Doze, geofence, atau foreground service.
 
 ## Status rilis
+
+Build lokal `testProdDebugUnitTest assembleProdRelease lintProdRelease` pada 2026-12-02 menghasilkan empat APK **0.32.5 (versionCode 38)** di `app/build/outputs/apk/prod/release/` dan arsip + `SHA256SUMS.txt` di `/home/terio-op/Downloads/MonitorUNG-0.32.5/` (arm64 `6.0 MB`, armv7 `5.0 MB`, x86_64 `6.2 MB`, universal `9.3 MB`). Keempat APK lolos `apksigner verify` dengan sertifikat rilis yang sama (`SHA-256 4e8a8649…`) sehingga dapat dipasang sebagai upgrade di atas 0.32.4, memuat `https://monitorterop.my.id`, pin intermediate YE1+YE2 (cocok dengan rantai TLS live), kredensial MQTT produksi (cocok dengan VPS `.env.production`), serta bebas `10.0.2.2:8000` dan `FCMService` (`ev_a0146826...`). Belum dipublikasikan dan belum diuji di perangkat fisik.
 
 Build lokal `testProdDebugUnitTest assembleProdRelease --offline` pada 2026-11-23 menghasilkan empat APK **0.32.3 (versionCode 36)** di `app/build/outputs/apk/prod/release/`; 44 unit test 0 gagal, keempat APK lolos `apksigner verify` dan ditandatangani sertifikat yang sama (`SHA-256 4e8a8649…`) sehingga bisa memasang sebagai update di atas 0.32.2. Arsip + `SHA256SUMS.txt` di `/home/terio-op/Downloads/MonitorUNG-0.32.3/`. Belum dipublikasikan dan belum diuji di perangkat.
 

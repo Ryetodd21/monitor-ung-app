@@ -16,8 +16,8 @@ android {
         applicationId = "com.monitorung.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = 37
-        versionName = "0.32.4"
+        versionCode = 38
+        versionName = "0.32.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
