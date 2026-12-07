@@ -21,12 +21,16 @@ import java.time.ZoneId
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 internal sealed interface BatchSyncOutcome {
     data class Synced(val count: Int, val remaining: Boolean) : BatchSyncOutcome
     data object Unauthorized : BatchSyncOutcome
     data class Failed(val message: String) : BatchSyncOutcome
 }
+
+private val syncBatchMutex = Mutex()
 
 /**
  * Jalur tunggal kirim batch log pending ke `/api/logs/batch` (dipakai sinkronisasi manual & otomatis).
@@ -39,9 +43,9 @@ internal suspend fun syncPendingBatches(
     appUsageLogDao: AppUsageLogDao,
     locationLogDao: LocationLogDao,
     maxBatches: Int = 10,
-): BatchSyncOutcome {
+    deviceId: String = com.monitorung.app.util.installationId(context),
+): BatchSyncOutcome = syncBatchMutex.withLock {
     val studentId = authRepository.awaitStudentId() ?: return BatchSyncOutcome.Failed("No user")
-    val deviceId = com.monitorung.app.util.installationId(context)
     var totalSynced = 0
 
     repeat(maxBatches) {
@@ -90,7 +94,7 @@ internal suspend fun syncPendingBatches(
         }
     }
     val remaining = appUsageLogDao.getPendingCount(studentId) > 0 || locationLogDao.getPendingCount(studentId) > 0
-    return BatchSyncOutcome.Synced(totalSynced, remaining = remaining)
+    return@withLock BatchSyncOutcome.Synced(totalSynced, remaining = remaining)
 }
 
 @Singleton
@@ -108,14 +112,11 @@ class DataSyncManager @Inject constructor(
         private const val SYNC_WORK_NAME = "data_sync_pending"
         // Battery thresholds — sync only proceeds if battery >= this level
         private const val BATTERY_THRESHOLD_LOW = 20
-        // Sync only proceeds if battery is above threshold, unless charging
-        private const val BATTERY_THRESHOLD_NORMAL = 15
     }
 
     /**
-     * Sync all pending data. If not within 22:00-04:00 WITA window,
-     * data stays queued. If no internet, queues a network-constrained work.
-     * If battery is critically low (< 15%) and device is not charging, defers sync.
+     * Sync all pending data within 22:00-04:00 WITA. Offline and low-battery
+     * exits enqueue constrained work so pending logs retry when conditions recover.
      */
     suspend fun syncPendingData(): Boolean {
         val now = LocalTime.now(ZoneId.of("Asia/Makassar"))
@@ -129,11 +130,9 @@ class DataSyncManager @Inject constructor(
             return false
         }
 
-        // Battery-aware check: skip sync if battery is critically low and not charging
         val batteryLevel = getBatteryLevel(context)
         val isCharging = isDeviceCharging(context)
         if (batteryLevel < BATTERY_THRESHOLD_LOW && !isCharging) {
-            // Defer sync — device is low on battery and not charging
             scheduleBatteryDeferredSync()
             return false
         }
@@ -155,64 +154,44 @@ class DataSyncManager @Inject constructor(
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             scheduleNetworkConstrainedSync()
             false
         }
     }
 
-    /**
-     * Network-only sync — no battery constraint since WorkManager will
-     * respect system battery-saver mode automatically.
-     */
     fun scheduleNetworkConstrainedSync() {
-        val constraints = Constraints.Builder()
-            .setRequiredNetworkType(NetworkType.CONNECTED)
-            .build()
-
         val work = OneTimeWorkRequestBuilder<DataSyncWorker>()
-            .setConstraints(constraints)
+            .setConstraints(Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build())
             .addTag("data_sync")
             .build()
-
-        workManager.enqueueUniqueWork(
-            SYNC_WORK_NAME,
-            ExistingWorkPolicy.KEEP,
-            work
-        )
+        workManager.enqueueUniqueWork(SYNC_WORK_NAME, ExistingWorkPolicy.KEEP, work)
     }
 
-    /**
-     * Battery-deferred sync: only runs when battery is NOT low.
-     * WorkManager automatically skips this when system battery-saver is active.
-     */
     private fun scheduleBatteryDeferredSync() {
-        val constraints = Constraints.Builder()
-            .setRequiredNetworkType(NetworkType.CONNECTED)
-            .setRequiresBatteryNotLow(true)
-            .build()
-
         val work = OneTimeWorkRequestBuilder<DataSyncWorker>()
-            .setConstraints(constraints)
+            .setConstraints(Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .setRequiresBatteryNotLow(true)
+                .build())
             .addTag("data_sync_battery_aware")
             .build()
-
-        workManager.enqueueUniqueWork(
-            "data_sync_battery_deferred",
-            ExistingWorkPolicy.KEEP,
-            work
-        )
+        workManager.enqueueUniqueWork("data_sync_battery_deferred", ExistingWorkPolicy.KEEP, work)
     }
 
     fun scheduleSyncReminder(pendingCount: Int) {
         notificationScheduler.scheduleSyncReminder(pendingCount)
     }
 
-    fun scheduleAutoSync(forTomorrow: Boolean = false) = notificationScheduler.scheduleAutoSync(forTomorrow)
+    fun scheduleAutoSync(afterTrigger: Boolean = false) = notificationScheduler.scheduleAutoSync(afterTrigger)
 
     fun cancelAutoSync() {
         workManager.cancelUniqueWork(SYNC_WORK_NAME)
         workManager.cancelUniqueWork("data_sync_battery_deferred")
+        workManager.cancelAllWorkByTag("data_sync")
+        workManager.cancelAllWorkByTag("data_sync_battery_aware")
         workManager.cancelUniqueWork(NotificationScheduler.WORK_SYNC_SEND)
         workManager.cancelAllWorkByTag(NotificationScheduler.WORK_SYNC_SEND)
     }

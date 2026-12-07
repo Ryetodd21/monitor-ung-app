@@ -1,6 +1,5 @@
 package com.monitorung.app.data.push
 
-import android.content.Context
 import android.util.Log
 import com.google.gson.Gson
 import com.monitorung.app.BuildConfig
@@ -21,13 +20,13 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.eclipse.paho.client.mqttv3.IMqttDeliveryToken
-import org.eclipse.paho.client.mqttv3.IMqttToken
 import org.eclipse.paho.client.mqttv3.MqttAsyncClient
 import org.eclipse.paho.client.mqttv3.MqttCallback
 import org.eclipse.paho.client.mqttv3.MqttConnectOptions
 import org.eclipse.paho.client.mqttv3.MqttMessage
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import javax.inject.Inject
@@ -66,17 +65,26 @@ class MqttPushClient @Inject constructor(
     @Volatile private var client: MqttAsyncClient? = null
     @Volatile private var running = false
     private var loopJob: Job? = null
+    internal val pendingByTopic = ConcurrentHashMap<String, String>()
 
-    /**
-     * Publish a payload to an MQTT topic. Fire-and-forget — failures are logged
-     * and do not propagate. Callers use this for real-time app-usage events
-     * so the website dashboard receives data without waiting for the next REST sync.
-     */
+    /** Publish latest payload per topic; queues while connecting or temporarily offline. */
     fun publish(topic: String, payload: String) {
+        if (!running) return
         val c = client
-        if (c == null || !c.isConnected) return
+        if (c == null || !c.isConnected) {
+            pendingByTopic[topic] = payload
+            return
+        }
+        sendSigned(c, topic, payload)
+    }
+
+    private fun sendSigned(c: MqttAsyncClient, topic: String, payload: String) {
         scope.launch(Dispatchers.IO) {
             runCatching {
+                if (!running || client !== c || !c.isConnected) {
+                    if (running) pendingByTopic.putIfAbsent(topic, payload)
+                    return@runCatching
+                }
                 val token = authRepository.getRefreshToken()?.takeIf { it.isNotBlank() }
                     ?: return@runCatching
                 val sentAt = System.currentTimeMillis() / 1000
@@ -89,7 +97,10 @@ class MqttPushClient @Inject constructor(
                 msg.qos = 1
                 c.publish(topic, msg)
                 if (BuildConfig.DEBUG) Log.d(TAG, "telemetry published")
-            }.onFailure { Log.w(TAG, "publish failed ($topic): ${it.message}") }
+            }.onFailure {
+                if (running) pendingByTopic.putIfAbsent(topic, payload)
+                Log.w(TAG, "publish failed ($topic): ${it.message}")
+            }
         }
     }
 
@@ -105,7 +116,7 @@ class MqttPushClient @Inject constructor(
      * pinned to a degraded fallback forever.
      */
     @Synchronized
-    fun start(context: Context) {
+    fun start() {
         if (running) return
         running = true
         // Loop lama (sebelum stop()) bisa masih tertahan di delay; batalkan agar
@@ -134,7 +145,7 @@ class MqttPushClient @Inject constructor(
                 var cycleClient: MqttAsyncClient? = null
                 try {
                     val lost = CompletableDeferred<Unit>()
-                    cycleClient = connectAndSubscribe(context, brokerUrl, lost)
+                    cycleClient = connectAndSubscribe(brokerUrl, lost)
                     retry.connected()
                     // Tunggu callback connectionLost, bukan polling isConnected tiap 2 detik.
                     lost.await()
@@ -159,6 +170,7 @@ class MqttPushClient @Inject constructor(
         running = false
         loopJob?.cancel()
         loopJob = null
+        pendingByTopic.clear()
         closeClient(client)
         closeClient(pendingClient)
         _isConnected.value = false
@@ -183,7 +195,6 @@ class MqttPushClient @Inject constructor(
     }
 
     private suspend fun connectAndSubscribe(
-        context: Context,
         brokerUrl: String,
         lost: CompletableDeferred<Unit>,
     ): MqttAsyncClient {
@@ -296,6 +307,9 @@ class MqttPushClient @Inject constructor(
         pendingClient = null
         client = mqtt
         _isConnected.value = true
+        for ((topic, payload) in pendingByTopic.entries) {
+            if (pendingByTopic.remove(topic, payload)) sendSigned(mqtt, topic, payload)
+        }
         return mqtt
     }
 

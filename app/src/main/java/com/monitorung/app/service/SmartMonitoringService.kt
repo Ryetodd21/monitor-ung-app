@@ -75,7 +75,7 @@ class SmartMonitoringService : Service() {
             else -> {
                 val savedSession = getSavedSession()
                 if (savedSession != null) {
-                    mqttPushClient.start(applicationContext)
+                    mqttPushClient.start()
                     val state = try {
                         MonitoringState.valueOf(
                             sessionPrefs.getString(SessionPrefsKeys.KEY_STATE, "IN_CLASS") ?: "IN_CLASS"

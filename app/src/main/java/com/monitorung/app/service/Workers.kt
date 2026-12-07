@@ -26,7 +26,7 @@ class MorningNotificationWorker @AssistedInject constructor(
 
     override suspend fun doWork(): Result {
         monitoringManager.showMorningNotification()
-        notificationScheduler.scheduleMorningNotification(forTomorrow = true)
+        notificationScheduler.scheduleMorningNotification(afterTrigger = true)
         return Result.success()
     }
 }
@@ -136,7 +136,7 @@ class SyncReminderWorker @AssistedInject constructor(
             appUsageLogDao.getPendingCount(studentId) + locationLogDao.getPendingCount(studentId)
         } ?: 0
         monitoringManager.showSyncReminderNotification(pendingCount, minutesUntil22 = 15)
-        notificationScheduler.scheduleSyncReminder(pendingCount, forTomorrow = true)
+        notificationScheduler.scheduleSyncReminder(pendingCount, afterTrigger = true)
         return Result.success()
     }
 }
@@ -154,7 +154,7 @@ class AutoSyncWorker @AssistedInject constructor(
         // brings `monitor_prefs` in line with the rest of the storage stack.
         val prefs = SecurePrefs.get(applicationContext, "monitor_prefs")
         val autoSync = prefs.getBoolean("auto_sync_enabled", true)
-        dataSyncManager.scheduleAutoSync(forTomorrow = true)
+        dataSyncManager.scheduleAutoSync(afterTrigger = true)
         if (!autoSync) return Result.success()
         return if (dataSyncManager.syncPendingData()) Result.success()
         else if (runAttemptCount >= AppConstants.MAX_WORKER_RETRY_ATTEMPTS) Result.failure()

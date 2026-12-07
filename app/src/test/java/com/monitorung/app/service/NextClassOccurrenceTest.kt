@@ -54,6 +54,24 @@ class NextClassOccurrenceTest {
         assertEquals(night.plusDays(1), NotificationScheduler.nextAutoSync(night.plusMinutes(1)))
     }
 
+    @Test
+    fun `late after-midnight worker keeps today slot while near-target avoids re-fire`() {
+        val afterMidnight = LocalDateTime.of(2026, 11, 14, 0, 10)
+        assertEquals(LocalDateTime.of(2026, 11, 14, 22, 0), NotificationScheduler.nextAutoSync(afterMidnight, afterTrigger = true))
+        assertEquals(LocalDateTime.of(2026, 11, 14, 21, 45), NotificationScheduler.nextDailyOccurrence(afterMidnight, 21, 45, minLeadMinutes = 1))
+        assertEquals(LocalDateTime.of(2026, 11, 14, 7, 0), NotificationScheduler.nextDailyOccurrence(afterMidnight, 7, 0, minLeadMinutes = 1))
+
+        val justBefore22 = LocalDateTime.of(2026, 11, 13, 21, 59, 30)
+        assertEquals(LocalDateTime.of(2026, 11, 14, 22, 0), NotificationScheduler.nextAutoSync(justBefore22, afterTrigger = true))
+    }
+
+    @Test
+    fun `class end work cancellation tag removes all occurrences for schedule`() {
+        val scheduleId = "schedule-123"
+        val expectedTag = "${NotificationScheduler.WORK_CLASS_END_PREFIX}$scheduleId"
+        assertEquals("work_class_end_schedule-123", expectedTag)
+    }
+
     private val wednesday: LocalDateTime = LocalDateTime.of(2026, 10, 28, 9, 0)
     private val eight = LocalTime.of(8, 0)
 

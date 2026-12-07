@@ -68,6 +68,7 @@ fun SettingsScreen(
     val dataDeleted by settingsViewModel.dataDeleted.collectAsStateWithLifecycle()
     val pendingCount by settingsViewModel.pendingCount.collectAsStateWithLifecycle()
     val syncState by settingsViewModel.syncState.collectAsStateWithLifecycle()
+    val syncError by settingsViewModel.syncError.collectAsStateWithLifecycle()
     val lastMqttEvent by settingsViewModel.lastMqttEvent.collectAsStateWithLifecycle()
     val mqttConnected by settingsViewModel.mqttConnected.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
@@ -203,9 +204,28 @@ fun SettingsScreen(
                     icon = Icons.Default.Sync,
                     title = stringResource(R.string.settings_sync_now),
                     subtitle = stringResource(R.string.settings_sync_now_subtitle),
-                    onClick = { settingsViewModel.syncNow() },
+                    onClick = if (syncState.isSyncing) null else ({ settingsViewModel.syncNow() }),
                     trailing = { Icon(Icons.Default.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) }
                 )
+                syncError?.let { msg ->
+                    Row(
+                        modifier = Modifier.padding(start = 50.dp, end = 16.dp, bottom = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.ErrorOutline,
+                            contentDescription = null,
+                            tint = Red500,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Red500,
+                        )
+                    }
+                }
                 SettingsItem(
                     icon = Icons.Default.Wifi,
                     title = stringResource(R.string.settings_mqtt_connection),

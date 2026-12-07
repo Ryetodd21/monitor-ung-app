@@ -40,6 +40,9 @@ class SettingsViewModel @Inject constructor(
     private val _syncState = MutableStateFlow(SyncState())
     val syncState = _syncState.asStateFlow()
 
+    private val _syncError = MutableStateFlow<String?>(null)
+    val syncError = _syncError.asStateFlow()
+
     /** Last MQTT event seen by the local push client. Drives the Settings tile
      * so the user can confirm the broker is actually delivering messages —
      * `connected` alone doesn't prove it (TCP may be up while the broker
@@ -58,15 +61,19 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch {
             usageRepository.getSyncState().collect { state ->
                 _pendingCount.value = state.pendingCount
-                _syncState.value = state
+                if (state.pendingCount == 0) _syncError.value = null
+                _syncState.value = state.copy(isSyncing = _syncState.value.isSyncing)
             }
         }
     }
 
     fun syncNow() {
+        if (_syncState.value.isSyncing) return
         viewModelScope.launch {
+            _syncError.value = null
             _syncState.value = _syncState.value.copy(isSyncing = true)
             usageRepository.syncPendingLogs()
+                .onFailure { e -> _syncError.value = e.message ?: "Sinkronisasi gagal" }
             // Re-query to pick up the persisted last_sync timestamp.
             usageRepository.getSyncState().first().let { state ->
                 _syncState.value = state.copy(isSyncing = false)

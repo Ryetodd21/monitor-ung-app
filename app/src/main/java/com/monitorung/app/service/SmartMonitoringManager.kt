@@ -20,6 +20,7 @@ import com.monitorung.app.data.local.entity.LocationLogEntity
 import com.monitorung.app.data.lock.UnlockTracker
 import com.monitorung.app.data.push.MqttPushClient
 import com.monitorung.app.data.remote.dto.locationRecordedAt
+import com.monitorung.app.data.remote.dto.toMqttPayload
 import com.monitorung.app.data.remote.dto.toSyncDto
 import com.monitorung.app.data.snapshot.classUsage
 import com.monitorung.app.domain.model.ClassSession
@@ -33,6 +34,7 @@ import com.monitorung.app.util.AppCategorizer
 import com.monitorung.app.util.SecurePrefs
 import com.monitorung.app.util.SessionPrefsKeys
 import com.monitorung.app.util.getBatteryLevel as readBatteryLevel
+import com.monitorung.app.util.installationId
 import com.monitorung.app.util.isDeviceCharging
 import android.app.usage.UsageStatsManager
 import com.google.gson.Gson
@@ -56,19 +58,6 @@ class SmartMonitoringManager @Inject constructor(
 ) {
     private val gson = Gson()
 
-    // MQTT payload — serialized via Gson to avoid injection vulnerabilities
-    // from string interpolation (e.g. a scheduleId containing a double-quote).
-    private data class MqttLogPayload(
-        val log_date: String,
-        val total_screen_time_minutes: Long,
-        val social_media_time_minutes: Long,
-        val game_time_minutes: Long,
-        val other_app_time_minutes: Long,
-        val unlock_count: Long,
-        val used_during_class: Boolean,
-        val device_id: String?,
-        val schedule_id: String?,
-    )
     companion object {
         const val NOTIFICATION_CHANNEL_MONITORING = "monitor_ung_monitoring"
         const val NOTIFICATION_CHANNEL_REMINDER = "monitor_ung_reminder"
@@ -234,6 +223,8 @@ class SmartMonitoringManager @Inject constructor(
         val notification = createMonitoringNotification(session)
         _currentNotification.value = notification
         notificationManager.notify(NOTIFICATION_ID_FOREGROUND, notification)
+        // Mulai MQTT di sini juga agar kelas yang berjalan saat FGS ditolak Android 12+ tetap live.
+        mqttPushClient.start()
 
         // Collect SOT on a repeating interval for the whole class. Storing the
         // Job so stopAll() can cancel it — otherwise a rapid start/stop/start
@@ -410,19 +401,8 @@ class SmartMonitoringManager @Inject constructor(
             appUsageLogDao.replaceDay(entity)
 
             // Real-time: push to MQTT memakai batas clamp yang sama dengan jalur HTTP (0..1440 & 0..200)
-            // agar subscriber tidak menolak pesan pengguna dengan >200 unlock harian.
-            val syncDto = entity.toSyncDto()
-            val payload = MqttLogPayload(
-                log_date = syncDto.logDate,
-                total_screen_time_minutes = syncDto.totalScreenTimeMinutes.toLong(),
-                social_media_time_minutes = syncDto.socialMediaTimeMinutes.toLong(),
-                game_time_minutes = syncDto.gameTimeMinutes.toLong(),
-                other_app_time_minutes = syncDto.otherAppTimeMinutes.toLong(),
-                unlock_count = syncDto.unlockCount.toLong(),
-                used_during_class = syncDto.usedDuringClass,
-                device_id = com.monitorung.app.util.installationId(context),
-                schedule_id = syncDto.scheduleId,
-            )
+            // dan map key eksplisit agar R8 tidak mengubah nama field JSON.
+            val payload = entity.toSyncDto().toMqttPayload(installationId(context))
             mqttPushClient.publish("students/$studentId/logs", gson.toJson(payload))
 
             _status.update { if (it.currentSession == session) it.copy(lastSotCollectedAt = now) else it }

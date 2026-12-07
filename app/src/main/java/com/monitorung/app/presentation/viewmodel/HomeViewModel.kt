@@ -39,6 +39,7 @@ class HomeViewModel @Inject constructor(
     private val usageRepository: UsageRepository,
     private val scheduleRepository: ScheduleRepository,
     private val api: com.monitorung.app.data.remote.api.MonitorUNGApi,
+    private val notificationScheduler: com.monitorung.app.service.NotificationScheduler,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(HomeUiState())
@@ -344,8 +345,7 @@ class ScheduleViewModel @Inject constructor(
             _uiState.update { it.copy(isLoading = true) }
             scheduleRepository.deleteSchedule(scheduleId)
                 .onSuccess {
-                    // Drop the reminder/start work for the deleted row — otherwise
-                    // it keeps firing for a schedule the student no longer has.
+                    // Drop pending class-end collection too; it is keyed per occurrence.
                     notificationScheduler.cancelClassWork(scheduleId)
                     _uiState.update { it.copy(isLoading = false, actionSuccess = "Jadwal berhasil dihapus.") }
                     loadSchedules()

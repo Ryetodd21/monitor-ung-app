@@ -27,7 +27,8 @@ class NotificationScheduler @Inject constructor(
         const val WORK_SYNC_SEND = "work_sync_send"
         const val WORK_CLASS_REMINDER_PREFIX = "work_class_reminder_"
         const val WORK_CLASS_START_PREFIX = "work_class_start_"
-        const val WORK_CLASS_END_PREFIX = "work_class_end_"
+        internal const val WORK_CLASS_END_PREFIX = "work_class_end_"
+        internal fun classEndTag(scheduleId: String) = "${WORK_CLASS_END_PREFIX}${scheduleId}"
         const val WORK_DATA_COLLECT = "work_data_collect"
         const val WORK_KEEP_ALIVE = "work_monitoring_keep_alive"
 
@@ -54,10 +55,18 @@ class NotificationScheduler @Inject constructor(
         }
         internal const val AUTO_SYNC_JITTER_MAX_MS = 15L * 60L * 1000L
 
-        internal fun nextAutoSync(now: LocalDateTime): LocalDateTime {
-            val target = now.toLocalDate().atTime(22, 0)
-            return if (target.isAfter(now)) target else target.plusDays(1)
+        internal fun nextDailyOccurrence(
+            now: LocalDateTime,
+            hour: Int,
+            minute: Int = 0,
+            minLeadMinutes: Long = 0,
+        ): LocalDateTime {
+            val target = now.toLocalDate().atTime(hour, minute)
+            return if (target.isAfter(now.plusMinutes(minLeadMinutes))) target else target.plusDays(1)
         }
+
+        internal fun nextAutoSync(now: LocalDateTime, afterTrigger: Boolean = false): LocalDateTime =
+            nextDailyOccurrence(now, 22, 0, if (afterTrigger) 1L else 0L)
 
         internal fun occurrenceSession(session: ClassSession, start: LocalDateTime): ClassSession? {
             val zone = ZoneId.of("Asia/Makassar")
@@ -73,15 +82,9 @@ class NotificationScheduler @Inject constructor(
     }
 
     // ─── Morning notification at 07:00 WITA ────────────────────────────────────
-    fun scheduleMorningNotification(forTomorrow: Boolean = false) {
+    fun scheduleMorningNotification(afterTrigger: Boolean = false) {
         val now = java.time.LocalDateTime.now(java.time.ZoneId.of("Asia/Makassar"))
-        var target = now.toLocalDate().atTime(7, 0)
-
-        // WITA = UTC+8, LocalDateTime.now() already adjusted
-
-        if (forTomorrow || now.toLocalTime().isAfter(target.toLocalTime())) {
-            target = now.toLocalDate().plusDays(1).atTime(7, 0)
-        }
+        val target = nextDailyOccurrence(now, 7, 0, if (afterTrigger) 1L else 0L)
 
         val delayMs = java.time.Duration.between(now, target).toMillis().coerceAtLeast(0)
 
@@ -182,7 +185,7 @@ class NotificationScheduler @Inject constructor(
         val endWork = OneTimeWorkRequestBuilder<ClassEndWorker>()
             .setInitialDelay((occurrence.endTimestamp - System.currentTimeMillis()).coerceAtLeast(0), TimeUnit.MILLISECONDS)
             .setInputData(data)
-            .addTag("${WORK_CLASS_END_PREFIX}${session.scheduleId}")
+            .addTag(classEndTag(session.scheduleId))
             .build()
         workManager.enqueueUniqueWork(
             "${WORK_CLASS_END_PREFIX}${session.scheduleId}_${occurrence.startTimestamp}",
@@ -205,13 +208,9 @@ class NotificationScheduler @Inject constructor(
         nextClassOccurrence(dayOfWeek, time, LocalDateTime.now(zone), minDaysAhead)
 
     // ─── Sync reminder at 21:45 WITA ────────────────────────────────────────────
-    fun scheduleSyncReminder(pendingCount: Int, forTomorrow: Boolean = false) {
+    fun scheduleSyncReminder(pendingCount: Int, afterTrigger: Boolean = false) {
         val now = java.time.LocalDateTime.now(ZoneId.of("Asia/Makassar"))
-        var target = now.toLocalDate().atTime(21, 45)
-
-        if (forTomorrow || now.toLocalTime().isAfter(target.toLocalTime())) {
-            target = now.toLocalDate().plusDays(1).atTime(21, 45)
-        }
+        val target = nextDailyOccurrence(now, 21, 45, if (afterTrigger) 1L else 0L)
 
         val delayMs = java.time.Duration.between(now, target).toMillis()
 
@@ -229,13 +228,9 @@ class NotificationScheduler @Inject constructor(
     }
 
     // ─── Sync at 22:00 WITA ─────────────────────────────────────────────────
-    fun scheduleAutoSync(forTomorrow: Boolean = false) {
+    fun scheduleAutoSync(afterTrigger: Boolean = false) {
         val now = java.time.LocalDateTime.now(ZoneId.of("Asia/Makassar"))
-        val target = if (forTomorrow) {
-            now.toLocalDate().plusDays(1).atTime(22, 0)
-        } else {
-            nextAutoSync(now)
-        }
+        val target = nextAutoSync(now, afterTrigger)
 
         // Sebar beban 22:00 WITA hingga +15 menit agar ratusan HP di Wi-Fi kampus tidak menembak /api/logs/batch serentak.
         val jitterMs = ThreadLocalRandom.current().nextLong(0L, AUTO_SYNC_JITTER_MAX_MS)

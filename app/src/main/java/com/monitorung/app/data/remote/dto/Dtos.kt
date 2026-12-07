@@ -207,6 +207,19 @@ fun AppUsageLogEntity.toSyncDto(): AppUsageLogDto {
     )
 }
 
+/** Explicit key map so R8 obfuscation cannot rename live MQTT fields. */
+internal fun AppUsageLogDto.toMqttPayload(deviceId: String?): Map<String, Any?> = mapOf(
+    "log_date" to logDate,
+    "total_screen_time_minutes" to totalScreenTimeMinutes.toLong(),
+    "social_media_time_minutes" to socialMediaTimeMinutes.toLong(),
+    "game_time_minutes" to gameTimeMinutes.toLong(),
+    "other_app_time_minutes" to otherAppTimeMinutes.toLong(),
+    "unlock_count" to unlockCount.toLong(),
+    "used_during_class" to usedDuringClass,
+    "device_id" to deviceId,
+    "schedule_id" to scheduleId,
+)
+
 data class LocationLogDto(
     @SerializedName("client_id") val clientId: String? = null,
     @SerializedName("recorded_at") val recordedAt: String,

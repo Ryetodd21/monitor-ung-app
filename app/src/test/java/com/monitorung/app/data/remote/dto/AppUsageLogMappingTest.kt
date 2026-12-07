@@ -1,5 +1,7 @@
 package com.monitorung.app.data.remote.dto
 
+import com.google.gson.Gson
+import com.google.gson.JsonParser
 import com.monitorung.app.data.local.entity.AppUsageLogEntity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -81,5 +83,20 @@ class AppUsageLogMappingTest {
         assertEquals(25, dto.unlockCount)
         assertTrue(dto.usedDuringClass)
         assertEquals("sched-1", dto.scheduleId)
+    }
+
+    @Test
+    fun `mqttPayload uses explicit snake_case keys immune to R8 field renaming`() {
+        val json = Gson().toJson(entity(unlocks = 350).toSyncDto().toMqttPayload("dev-99"))
+        val obj = JsonParser.parseString(json).asJsonObject
+        assertEquals("2026-11-26", obj["log_date"].asString)
+        assertEquals(120L, obj["total_screen_time_minutes"].asLong)
+        assertEquals(40L, obj["social_media_time_minutes"].asLong)
+        assertEquals(30L, obj["game_time_minutes"].asLong)
+        assertEquals(50L, obj["other_app_time_minutes"].asLong)
+        assertEquals(200L, obj["unlock_count"].asLong)
+        assertTrue(obj["used_during_class"].asBoolean)
+        assertEquals("dev-99", obj["device_id"].asString)
+        assertEquals("sched-1", obj["schedule_id"].asString)
     }
 }
