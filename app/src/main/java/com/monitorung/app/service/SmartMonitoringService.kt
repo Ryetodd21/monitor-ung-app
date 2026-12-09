@@ -1,12 +1,13 @@
 package com.monitorung.app.service
 
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 import android.app.Service
 import android.content.Intent
 import android.content.SharedPreferences
-import android.os.Build
 import android.os.IBinder
+import com.monitorung.app.R
 import com.monitorung.app.data.push.MqttPushClient
 import com.monitorung.app.domain.model.ClassSession
 import com.monitorung.app.domain.model.MonitoringState
@@ -121,7 +122,9 @@ class SmartMonitoringService : Service() {
             SmartMonitoringManager.NOTIFICATION_CHANNEL_MONITORING,
         )
             .setContentTitle("Monitor UNG")
-            .setSmallIcon(android.R.drawable.ic_menu_compass)
+            .setContentText("Menyelesaikan pemantauan...")
+            .setSmallIcon(R.drawable.ic_notif_monitorung)
+            .setColor(ContextCompat.getColor(this, R.color.notif_brand_blue))
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
         try {

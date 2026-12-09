@@ -1,5 +1,6 @@
 package com.monitorung.app.presentation
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -47,7 +48,9 @@ import com.monitorung.app.presentation.ui.theme.RadiusXL
 import com.monitorung.app.presentation.viewmodel.AppAccessState
 import com.monitorung.app.presentation.viewmodel.LoginViewModel
 import com.monitorung.app.presentation.viewmodel.ThemeViewModel
+import com.monitorung.app.service.EXTRA_NOTIFICATION_TAB
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.flow.MutableStateFlow
 
 @AndroidEntryPoint
 // Round 26 audit (P0 #2): Changed base class from ComponentActivity to
@@ -64,16 +67,20 @@ import dagger.hilt.android.AndroidEntryPoint
 // recognize in the direct-superclass check).
 class MainActivity : FragmentActivity() {
 
+    private val pendingNotificationTab = MutableStateFlow<String?>(null)
+
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
+        pendingNotificationTab.value = intent?.getStringExtra(EXTRA_NOTIFICATION_TAB)
         enableEdgeToEdge()
 
         setContent {
             val themeViewModel: ThemeViewModel = hiltViewModel()
             val themeVariant by themeViewModel.themeVariant.collectAsStateWithLifecycle()
             val windowSizeClass = calculateWindowSizeClass(this)
+            val targetTab by pendingNotificationTab.collectAsStateWithLifecycle()
 
             val loginViewModel: LoginViewModel = hiltViewModel()
             DisposableEffect(loginViewModel) {
@@ -160,7 +167,9 @@ class MainActivity : FragmentActivity() {
                                         AppNavigation(
                                             windowSizeClass = windowSizeClass,
                                             loginViewModel = loginViewModel,
-                                            onLogout = { loginViewModel.logout() }
+                                            onLogout = { loginViewModel.logout() },
+                                            pendingTab = targetTab,
+                                            onConsumePendingTab = { pendingNotificationTab.value = null },
                                         )
                                     }
                                 }
@@ -172,6 +181,12 @@ class MainActivity : FragmentActivity() {
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.getStringExtra(EXTRA_NOTIFICATION_TAB)?.let { pendingNotificationTab.value = it }
     }
 }
 

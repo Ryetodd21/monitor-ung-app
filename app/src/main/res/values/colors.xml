@@ -9,4 +9,8 @@
     <!-- Chart Colors -->
     <!-- Splash -->
     <color name="splash_background">#FF4361EE</color>
+    <!-- Notification Accents (matches Theme.kt colorblind-safe palette) -->
+    <color name="notif_brand_blue">#FF2454C6</color>
+    <color name="notif_success_teal">#FF0F766E</color>
+    <color name="notif_warning_amber">#FF92400E</color>
 </resources>

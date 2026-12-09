@@ -68,8 +68,7 @@ class NextClassOccurrenceTest {
     @Test
     fun `class end work cancellation tag removes all occurrences for schedule`() {
         val scheduleId = "schedule-123"
-        val expectedTag = "${NotificationScheduler.WORK_CLASS_END_PREFIX}$scheduleId"
-        assertEquals("work_class_end_schedule-123", expectedTag)
+        assertEquals("work_class_end_schedule-123", NotificationScheduler.classEndTag(scheduleId))
     }
 
     private val wednesday: LocalDateTime = LocalDateTime.of(2026, 10, 28, 9, 0)

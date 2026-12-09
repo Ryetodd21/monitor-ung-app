@@ -29,7 +29,7 @@ import com.monitorung.app.domain.model.MonitoringStatus
 import com.monitorung.app.domain.repository.AuthRepository
 import com.monitorung.app.domain.repository.CampusConfigRepository
 import com.monitorung.app.domain.repository.ScheduleRepository
-import com.monitorung.app.presentation.MainActivity
+import com.monitorung.app.R
 import com.monitorung.app.util.AppCategorizer
 import com.monitorung.app.util.SecurePrefs
 import com.monitorung.app.util.SessionPrefsKeys
@@ -119,73 +119,20 @@ class SmartMonitoringManager @Inject constructor(
     }
 
     init {
-        createNotificationChannels()
-    }
-
-    private fun createNotificationChannels() {
-
-        // FIX M5/L2: skip if channels already exist to avoid redundant work on every
-        // manager init (Singleton is constructed once per process). Android's
-        // createNotificationChannel is idempotent (no-op if exists) but checking first
-        // avoids the IPC overhead of the system IPC call.
-        val existingChannels = notificationManager.notificationChannels
-        listOf(
-            NotificationChannel(NOTIFICATION_CHANNEL_MONITORING, "Monitoring Aktif", NotificationManager.IMPORTANCE_LOW)
-                .apply { description = "Status monitoring aplikasi" },
-            NotificationChannel(NOTIFICATION_CHANNEL_REMINDER, "Pengingat Jadwal", NotificationManager.IMPORTANCE_HIGH)
-                .apply { description = "Pengingat jadwal kuliah" },
-            NotificationChannel(NOTIFICATION_CHANNEL_SYNC, "Sinkronisasi Data", NotificationManager.IMPORTANCE_DEFAULT)
-                .apply { description = "Pengingat sinkronisasi data" },
-        ).forEach { channel ->
-            if (existingChannels.none { it.id == channel.id }) {
-                notificationManager.createNotificationChannel(channel)
-            }
-        }
+        ensureNotificationChannels(context)
     }
 
     // ─── Morning notification at 07:00 WITA ──────────────────────────────────────
     fun showMorningNotification() {
         ensureScope().launch {
             val todaySchedules = scheduleRepository.getSchedulesByDay(getCurrentDayOfWeek()).first()
-            if (todaySchedules.isEmpty()) {
-                showReminderNotification(
-                    NOTIFICATION_ID_MORNING,
-                    "Selamat Pagi!",
-                    "Tidak ada jadwal kuliah hari ini. Tetap semangat!",
-                    NotificationCompat.PRIORITY_DEFAULT
-                )
-                return@launch
-            }
-
-            val firstClass = todaySchedules.firstOrNull()
-            val locationInfo = if (!firstClass?.room.isNullOrEmpty()) {
-                "Ruangan ${firstClass.room}"
-            } else {
-                ""
-            }
-            val timeInfo = if (firstClass != null) {
-                "${firstClass.startTime} - ${firstClass.endTime}"
-            } else {
-                ""
-            }
-
-            showReminderNotification(
-                NOTIFICATION_ID_MORNING,
-                "Selamat Pagi!",
-                "${firstClass?.courseName ?: "Jadwal"}\n$locationInfo $timeInfo",
-                NotificationCompat.PRIORITY_DEFAULT
-            )
+            notifySpec(NOTIFICATION_ID_MORNING, morningBriefSpec(todaySchedules))
         }
     }
 
     // ─── Class reminder 2h before ──────────────────────────────────────────────
     fun showClassReminderNotification(session: ClassSession) {
-        showReminderNotification(
-            NOTIFICATION_ID_CLASS_REMINDER,
-            "Jadwal Kuliah Mendatang",
-            "${session.courseName}\nRuangan ${session.room}\n${session.startTime} - ${session.endTime}",
-            NotificationCompat.PRIORITY_HIGH
-        )
+        notifySpec(NOTIFICATION_ID_CLASS_REMINDER, classReminderSpec(session))
     }
 
     // ─── Start monitoring during the class window ──────────────────────────────
@@ -283,7 +230,7 @@ class SmartMonitoringManager @Inject constructor(
 
         if (!isOnCampus && _status.value.state == MonitoringState.IN_CLASS) {
             _status.update { it.copy(state = MonitoringState.OUTSIDE_CLASS) }
-            updateForegroundNotification(session.copy(courseName = "${session.courseName} ⚠️"))
+            updateForegroundNotification(session)
             showLocationAlert(session, isOnCampus)
         } else if (isOnCampus && _status.value.state == MonitoringState.OUTSIDE_CLASS) {
             _status.update { it.copy(state = MonitoringState.IN_CLASS) }
@@ -464,66 +411,18 @@ class SmartMonitoringManager @Inject constructor(
 
     // ─── Notifications ────────────────────────────────────────────────────────
     fun showSyncReminderNotification(pendingCount: Int, minutesUntil22: Int) {
-        val title = if (minutesUntil22 <= 15) "Kirim Data Sekarang!" else "Pengingat Sinkronisasi"
-        val text = if (pendingCount > 0) {
-            "$pendingCount data menunggu di-sync. Kirim sebelum jam 22:00 WITA."
-        } else {
-            "Semua data sudah tersinkron."
-        }
-        showReminderNotification(
-            NOTIFICATION_ID_SYNC_REMINDER,
-            title,
-            text,
-            NotificationCompat.PRIORITY_HIGH
-        )
+        notifySpec(NOTIFICATION_ID_SYNC_REMINDER, syncReminderSpec(pendingCount, minutesUntil22))
     }
 
     private fun showLocationAlert(session: ClassSession, isOnCampus: Boolean) {
-        val text = if (!isOnCampus) {
-            "Anda terdeteksi di luar kampus saat jam kuliah ${session.courseName}"
-        } else {
-            "Anda kembali ke kampus saat jam kuliah ${session.courseName}"
-        }
-        showReminderNotification(
-            NOTIFICATION_ID_LOCATION_ALERT,
-            if (!isOnCampus) "Alert Lokasi" else "Kembali ke Kampus",
-            text,
-            NotificationCompat.PRIORITY_HIGH
-        )
+        notifySpec(NOTIFICATION_ID_LOCATION_ALERT, locationAlertSpec(session, isOnCampus))
     }
 
-    private fun showReminderNotification(id: Int, title: String, text: String, priority: Int) {
-        val intent = Intent(context, MainActivity::class.java)
-        val pendingIntent = PendingIntent.getActivity(
-            context, 0, intent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
-        val notification = NotificationCompat.Builder(context, NOTIFICATION_CHANNEL_REMINDER)
-            .setContentTitle(title)
-            .setContentText(text)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentIntent(pendingIntent)
-            .setPriority(priority)
-            .setAutoCancel(true)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
-            .build()
-
-        notificationManager.notify(id, notification)
+    private fun notifySpec(id: Int, spec: NotificationSpec) {
+        notificationManager.notify(id, buildNotification(context, id, spec))
     }
 
     private fun createMonitoringNotification(session: ClassSession): Notification {
-        val stateText = when (_status.value.state) {
-            MonitoringState.IN_CLASS -> "Monitoring aktif, di kampus"
-            MonitoringState.OUTSIDE_CLASS -> "Peringatan: Monitoring aktif, di luar kampus"
-            else -> "Monitoring aktif"
-        }
-
-        val intent = Intent(context, MainActivity::class.java)
-        val pendingIntent = PendingIntent.getActivity(
-            context, 0, intent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
         val stopIntent = Intent(context, SmartMonitoringService::class.java).apply {
             action = SmartMonitoringService.ACTION_STOP
         }
@@ -531,18 +430,18 @@ class SmartMonitoringManager @Inject constructor(
             context, 1, stopIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val stopAction = NotificationCompat.Action.Builder(
+            R.drawable.ic_notif_stop,
+            "Hentikan",
+            stopPendingIntent,
+        ).build()
 
-        return NotificationCompat.Builder(context, NOTIFICATION_CHANNEL_MONITORING)
-            .setContentTitle(session.courseName)
-            .setContentText("$stateText\nRuangan ${session.room} · ${session.startTime}-${session.endTime}")
-            .setSmallIcon(android.R.drawable.ic_menu_compass)
-            .setContentIntent(pendingIntent)
-            .setOngoing(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .setStyle(NotificationCompat.BigTextStyle().bigText("$stateText\nRuangan ${session.room} · ${session.startTime}-${session.endTime}"))
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPendingIntent)
-            .build()
+        return buildNotification(
+            context,
+            NOTIFICATION_ID_FOREGROUND,
+            monitoringSpec(session, _status.value.state),
+            stopAction,
+        )
     }
 
     private fun updateForegroundNotification(session: ClassSession) {

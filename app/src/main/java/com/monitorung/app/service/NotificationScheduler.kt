@@ -329,6 +329,6 @@ class NotificationScheduler @Inject constructor(
     fun cancelClassWork(scheduleId: String) {
         workManager.cancelUniqueWork("${WORK_CLASS_REMINDER_PREFIX}$scheduleId")
         workManager.cancelUniqueWork("${WORK_CLASS_START_PREFIX}$scheduleId")
-        workManager.cancelAllWorkByTag("${WORK_CLASS_END_PREFIX}$scheduleId")
+        workManager.cancelAllWorkByTag(classEndTag(scheduleId))
     }
 }

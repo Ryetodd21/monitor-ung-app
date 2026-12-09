@@ -118,7 +118,7 @@ Pemetaan JSON di `Dtos.kt` harus cocok dengan schema server: `logs`, `locations`
 
 - `SmartMonitoringService` wajib memanggil `startForeground` nyata; manager menyediakan state/notifikasi. Hentikan receiver, coroutine, resource via `destroy()`/`close()`.
 - Session preferences mendukung pemulihan service; BootReceiver/keep-alive tidak boleh membangkitkan sesi pengguna yang sudah logout.
-- NotificationScheduler: reminder pagi 07:00, sync 21:45, auto-sync 22:00 WITA, reminder kelas, mulai monitoring. Worker kelas menjadwalkan ulang minggu berikutnya, mulai tepat jam kelas.
+- NotificationScheduler: reminder pagi 07:00, sync 21:45, auto-sync 22:00 WITA, reminder kelas, mulai monitoring. Worker kelas menjadwalkan ulang minggu berikutnya, mulai tepat jam kelas. Template, channel, dan builder notifikasi terpusat di `service/NotificationContent.kt` (ikon monokrom `ic_notif_*`, aksen warna aman buta warna `notif_*`, pengingat sinkronisasi ke channel `monitor_ung_sync`, serta deep-link tap ke tab tujuan via `EXTRA_NOTIFICATION_TAB`).
 - Background SOT tiap 4 jam + keep-alive terpisah. WorkManager tunduk pada constraint/OS; jam target bukan jaminan.
 - Topic keluar: `students/{studentId}/logs` dan `students/{studentId}/location`. `MqttPushClient` memakai Paho `MqttAsyncClient` dan berlangganan `dashboard/broadcast`. Broker dari config server; fallback terkonfigurasi dipakai pada percobaan berikutnya setelah tiga kegagalan primary berturut-turut. Menunggu config/backoff tidak dihitung sebagai kegagalan. Jeda 2/4/8/15/30 detik lalu tetap 30; koneksi dan subscribe sukses mereset penghitung dan jeda.
 - Production menolak downgrade transport tidak aman. Kredensial broker di APK bisa diekstrak; bukan identitas otorisasi per mahasiswa.

@@ -83,6 +83,8 @@ fun AppNavigation(
     windowSizeClass: WindowSizeClass,
     loginViewModel: LoginViewModel,
     onLogout: () -> Unit,
+    pendingTab: String? = null,
+    onConsumePendingTab: () -> Unit = {},
 ) {
     val navController = rememberNavController()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
@@ -95,6 +97,24 @@ fun AppNavigation(
     // Diangkat ke AppNavigation agar bottom bar dan konten body saling berbagi state.
     val pagerState = rememberPagerState(pageCount = { bottomNavItems.size })
     var showProfile by remember { mutableStateOf(false) }
+
+    LaunchedEffect(pendingTab, isTablet) {
+        val tab = pendingTab ?: return@LaunchedEffect
+        val targetIdx = bottomNavItems.indexOfFirst { it.route == tab }
+        if (targetIdx >= 0) {
+            if (isTablet) {
+                navController.navigate(bottomNavItems[targetIdx].route) {
+                    popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+                    launchSingleTop = true
+                    restoreState = true
+                }
+            } else {
+                showProfile = false
+                pagerState.scrollToPage(targetIdx)
+            }
+        }
+        onConsumePendingTab()
+    }
 
     // Sistem back menutup Profile dulu sebelum keluar activity.
     BackHandler(enabled = showProfile) {

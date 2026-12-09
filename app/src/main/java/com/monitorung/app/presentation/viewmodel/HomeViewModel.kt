@@ -39,7 +39,6 @@ class HomeViewModel @Inject constructor(
     private val usageRepository: UsageRepository,
     private val scheduleRepository: ScheduleRepository,
     private val api: com.monitorung.app.data.remote.api.MonitorUNGApi,
-    private val notificationScheduler: com.monitorung.app.service.NotificationScheduler,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(HomeUiState())
