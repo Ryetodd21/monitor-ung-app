@@ -23,21 +23,22 @@ jobs:
       # setup-android only installs platform-tools by default. compileSdk 37
       # resolves platform android-37.0 + build-tools 36.0.0; without them AGP
       # tries to auto-download and the build fails on a locked-down runner.
+      # Keep space-separated on one line: setup-android@v4 splits `packages` by
+      # `' '` rather than newlines.
       - uses: android-actions/setup-android@v4
         with:
-          packages: |
-            platform-tools
-            platforms;android-37.0
-            build-tools;36.0.0
+          packages: "platform-tools platforms;android-37.0 build-tools;36.0.0"
 
       - uses: gradle/actions/setup-gradle@v6
 
       # -PmqttPassword: prod buildTypes throw if it is missing. The value is
       # never used by dev* tasks; it only satisfies configuration-time check.
       - name: Unit tests
+        id: unit-tests
         run: ./gradlew :app:testDevDebugUnitTest -PmqttPassword=ci
 
       - name: Android Lint
+        id: lint
         run: ./gradlew :app:lintDevDebug -PmqttPassword=ci
 
       # Syft cannot read an APK (no dependency manifest inside), so the SBOM
@@ -53,7 +54,7 @@ jobs:
           retention-days: 30
 
       - name: Upload test + lint reports
-        if: always()
+        if: ${{ !cancelled() && (steps.unit-tests.outcome == 'success' || steps.unit-tests.outcome == 'failure' || steps.lint.outcome == 'success' || steps.lint.outcome == 'failure') }}
         uses: actions/upload-artifact@v7
         with:
           name: android-reports
