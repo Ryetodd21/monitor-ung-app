@@ -4,7 +4,7 @@ Aplikasi pemantauan distraksi belajar mahasiswa **Universitas Negeri Gorontalo**
 Menggabungkan screen time, jumlah unlock, jadwal kuliah, dan lokasi kampus untuk menghasilkan skor distraksi per kelas via PCA + K-Means (backend). Data dikumpulkan di HP, disinkronkan otomatis malam hari (22:00–04:00 WITA). apps ini membutuhkan 2 sistem lainnya
 
 - Production: <https://monitorterop.my.id>
-- Backend: `../server/` (FastAPI, port 8000) <https://github.com/Ryetodd21/server>
+- Backend: `../server/` (FastAPI, port 8000) <https://github.com/Ryetodd21/server-rs>
 - Android: `../monitor-ung-app/` <https://github.com/Ryetodd21/monitor-ung-app>Ryetodd21/website
 ---
 
