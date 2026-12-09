@@ -12,6 +12,10 @@ jobs:
   android:
     name: Android — unit tests, lint, SBOM
     runs-on: ubuntu-latest
+    env:
+      # gradle.properties is gitignored; without explicit jvmargs Gradle falls
+      # back to 512m heap / 384m metaspace and :app:lintAnalyzeDevDebug OOMs.
+      GRADLE_JVMARGS: -Xmx2048m -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8
     steps:
       - uses: actions/checkout@v7
 
@@ -35,16 +39,16 @@ jobs:
       # never used by dev* tasks; it only satisfies configuration-time check.
       - name: Unit tests
         id: unit-tests
-        run: ./gradlew :app:testDevDebugUnitTest -PmqttPassword=ci
+        run: ./gradlew :app:testDevDebugUnitTest -PmqttPassword=ci -Dorg.gradle.jvmargs="$GRADLE_JVMARGS"
 
       - name: Android Lint
         id: lint
-        run: ./gradlew :app:lintDevDebug -PmqttPassword=ci
+        run: ./gradlew :app:lintDevDebug -PmqttPassword=ci -Dorg.gradle.jvmargs="$GRADLE_JVMARGS"
 
       # Syft cannot read an APK (no dependency manifest inside), so the SBOM
       # comes from the Gradle dependency graph instead.
       - name: SBOM (CycloneDX)
-        run: ./gradlew :app:cyclonedxBom -PmqttPassword=ci
+        run: ./gradlew :app:cyclonedxBom -PmqttPassword=ci -Dorg.gradle.jvmargs="$GRADLE_JVMARGS"
 
       - name: Upload SBOM
         uses: actions/upload-artifact@v7
